@@ -10,6 +10,50 @@ you need to update.
 
 ## [Unreleased]
 
+### Added
+
+- **Settings audit.** Limiter (threshold, OverEasy, maximum input level) and
+  crossover (high-/low-pass frequency and type, gain, polarity) settings are
+  exported as gauges: `pa2_limiter_threshold_db{band}`,
+  `pa2_crossover_gain_db{band}` and so on. Crossover bands are labelled by the
+  device's number (`1`, `2`, `3`), since which band feeds which box depends on
+  the wiring.
+- **Stored-preset comparison.** Whenever the device reports the loaded preset
+  unedited, the exporter remembers its values and exports them as
+  `…_reference` series, with `pa2_setting_deviates{module,parameter}` marking
+  every setting that differs and `pa2_reference_known` saying whether a
+  reference exists. Kept in memory only.
+- **Edit log.** Every edit to an audited setting is logged at INFO with the
+  preset, old value, new value and stored value. Recalls are logged as one
+  line instead of as a burst of edits, preset commands are logged, and a store
+  that changes the stored values logs a warning.
+- `pa2_device_edit_count`: the device's own edit counter since power-on. It
+  keeps counting after `pa2_preset_modified` has latched on the first edit.
+- `PA2_WATCH_ALL_MODULES` / `--watch-all-modules` (off by default): also count
+  and log edits in the EQs, delays, mixer, compressor, subharmonic synth and
+  signal generator, through module-wide subscriptions.
+- `PA2_SETTLE_SECONDS` / `--settle` (default 2): quiet time before edits are
+  resolved and a reference is taken.
+- Alert rules `PA2SettingDeviatesFromPreset` and `PA2SettingsEdited`, with
+  tests.
+- The mock PA2 serves the audited settings with per-preset stored values,
+  latches `Changed` and counts edits like the device, pushes a full burst on
+  recall, and answers module-wide subscriptions the way firmware 1.2.0.1 does.
+
+### Changed
+
+- Limiter on/off edits are counted in `pa2_settings_changes_total{module="Limiter"}`
+  once the device has been quiet for the settle time, and not at all when
+  they arrive with a preset recall. Previously a recall counted as a limiter
+  change.
+- `pa2_settings_changes_total` has a new `module="Crossover"` series, and with
+  `PA2_WATCH_ALL_MODULES` one per watched module.
+
+### Fixed
+
+- `PA2PresetUnsaved` said unsaved edits are lost on a reboot. The PA2 restores
+  its last state on power-up, edits included; only a recall discards them.
+
 ## [0.4.0] — 2026-08-29
 
 ### Fixed
