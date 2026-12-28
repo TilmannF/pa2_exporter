@@ -802,3 +802,22 @@ def test_a_session_lost_mid_recall_takes_no_reference(reader, clock):
         reader.state.connected = False
     settle(clock, reader)                            # scrapes continue
     assert 66 not in reader.state.references
+
+
+def test_a_store_interrupted_by_an_edit_leaves_no_stale_reference(reader, clock):
+    """After a store the old reference may be wrong. If an edit beats the new
+    capture, the stored values are unknown — and must read as unknown rather
+    than as the pre-store values, which would hide a real difference."""
+    start_session(reader)
+    settle(clock, reader)                                # reference -21.0
+    push(reader, "set", THRESH, "-20.5dB", -20.5)
+    flag(reader, "set", True)
+    settle(clock, reader)
+    flag(reader, "set", False)                           # stored -20.5
+    clock[0] += 1
+    push(reader, "set", THRESH, "-21.0dB", -21.0)        # edited back at once
+    flag(reader, "set", True)
+    settle(clock, reader)
+    snapshot = collect(reader.state)
+    assert snapshot[("pa2_reference_known", frozenset())] == 0
+    assert not any(name == "pa2_setting_deviates" for name, _ in snapshot)

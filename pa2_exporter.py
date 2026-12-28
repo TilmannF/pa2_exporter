@@ -218,6 +218,9 @@ class State:
         # display)}. Survives reconnects — it describes the device's storage,
         # not the session — but not a restart: there is no on-disk state.
         self.references = {}
+        # References a store may have made obsolete, kept only to name what
+        # changed once the new one is captured. Never compared against.
+        self.superseded = {}
         self.capture_armed = None           # time a reference capture was armed
         # Edits waiting for the burst to settle: path -> dict. A recall pushes
         # every value at once; only once things are quiet can we tell a recall
@@ -267,7 +270,11 @@ class State:
                     log.debug("setting re-sent unchanged: %s", path)
                     continue
                 self.settings_changes[p["counter"]] += 1
-                ref = self.references.get(self.preset_number, {}).get(path)
+                # The stored value as last known when the edit was made, even
+                # if a store has since set that reference aside.
+                known = (self.references.get(self.preset_number)
+                         or self.superseded.get(self.preset_number) or {})
+                ref = known.get(path)
                 log.info(
                     "setting changed: preset=%s module=%s parameter=%s "
                     "old=%s new=%s%s%s",
@@ -293,7 +300,8 @@ class State:
         captured = {p: v for p, v in self.settings.items() if p in SETTINGS}
         if not captured:
             return
-        old = self.references.get(self.preset_number)
+        old = (self.references.get(self.preset_number)
+               or self.superseded.pop(self.preset_number, None))
         if old is not None:
             for path in sorted(set(old) & set(captured)):
                 if not values_equal(old[path][0], captured[path][0]):
@@ -570,6 +578,13 @@ class PA2Reader(threading.Thread):
             # Deliberately not marked as a recall: a store clears the flag
             # too, and the edit it saved must stay in the audit trail. A
             # recall announces itself through CurrentPreset instead.
+            if cmd == "set" and st.preset_number in st.references:
+                # A store may have rewritten the preset, so the reference is
+                # no longer trustworthy. Until the new capture succeeds the
+                # stored values are unknown; should an edit beat it, they stay
+                # unknown rather than quietly reading as the pre-store ones.
+                st.superseded[st.preset_number] = st.references.pop(
+                    st.preset_number)
             st.arm_capture(now)
 
 

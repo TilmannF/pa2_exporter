@@ -188,7 +188,9 @@ WARNING stored preset differs from its last reference: preset=12 module="Low Out
   lives in memory only.
 - **A store moves the reference.** Storing edited values makes them the new
   stored preset; the exporter logs a warning naming every setting whose stored
-  value changed.
+  value changed. Until the new reference is taken the stored values count as
+  unknown, and they stay unknown if somebody edits again within the settle
+  time — the old reference could otherwise hide a real difference.
 - **Recalls are not edits.** A recall pushes every value at once. Edits are
   resolved only once the device has been quiet for `PA2_SETTLE_SECONDS`, and a
   burst that comes with a recall is logged as one recall, not as thirty edits.
