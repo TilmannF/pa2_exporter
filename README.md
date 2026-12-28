@@ -343,7 +343,7 @@ anyone. CI runs them:
 
 ```bash
 docker run --rm --entrypoint=/bin/promtool -v "$PWD/examples:/w" -w /w \
-    prom/prometheus:v3.14.0 test rules alerts_test.yml
+    prom/prometheus:v3.17.0 test rules alerts_test.yml
 ```
 
 ## How it works
@@ -430,7 +430,7 @@ version of this mock pushed a plausible-looking value and taught us a model the
 real device does not honour. If you extend the mock, copy what the PA2 actually
 does — a mock that is nicer than the hardware is worse than no mock.
 
-CI runs lint and tests on Python 3.9 and 3.12, scans history with `gitleaks`,
+CI runs lint and tests on Python 3.10, 3.12 and 3.15, scans history with `gitleaks`,
 builds the image for amd64 and arm64, and smoke-tests the container against an
 unreachable device. Tagging `v*` publishes multi-arch images to GHCR.
 

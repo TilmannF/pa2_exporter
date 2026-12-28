@@ -42,6 +42,13 @@ you need to update.
 
 ### Changed
 
+- **Python 3.10 or newer is required.** 3.9 reached end of life in October
+  2025, the current releases of prometheus-client, pytest and setuptools no
+  longer support it, and GitHub's runners no longer offer it.
+- The container image runs on Python 3.15 (was 3.14).
+- Dependency floors raised to the versions tested: prometheus-client 0.27,
+  pytest 9.2, ruff 0.17, setuptools 84. CI and the documented `promtool`
+  command use Prometheus 3.17.
 - Limiter on/off edits are counted in `pa2_settings_changes_total{module="Limiter"}`
   once the device has been quiet for the settle time, and not at all when
   they arrive with a preset recall. Previously a recall counted as a limiter

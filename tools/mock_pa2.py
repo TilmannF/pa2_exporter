@@ -22,7 +22,6 @@ Any password is accepted. Stdlib only; not part of the installed package.
 import argparse
 import math
 import random
-import socket
 import socketserver
 import threading
 import time
@@ -129,7 +128,7 @@ class Handler(socketserver.BaseRequestHandler):
             if not chunk:
                 return False
             self.buf += chunk
-        except socket.timeout:
+        except TimeoutError:
             pass
         except OSError:
             return False

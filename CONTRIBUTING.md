@@ -64,7 +64,7 @@ than the hardware is worse than no mock.
 
 ```bash
 docker run --rm --entrypoint=/bin/promtool -v "$PWD/examples:/w" -w /w \
-    prom/prometheus:v3.14.0 test rules alerts_test.yml
+    prom/prometheus:v3.17.0 test rules alerts_test.yml
 ```
 
 `--entrypoint` is required: the image's default entrypoint is `prometheus`, so
