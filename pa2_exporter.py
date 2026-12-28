@@ -284,7 +284,10 @@ class State:
         recall or store (`Changed` = Unchanged): then live equals stored.
         """
         armed, self.capture_armed = self.capture_armed, None
-        if self.changed is not False or self.preset_number is None:
+        # Not while disconnected: what we hold may be a recall cut off half
+        # way, with values still left over from the previous preset.
+        if (not self.connected or self.changed is not False
+                or self.preset_number is None):
             log.debug("reference capture armed at %s abandoned", armed)
             return
         captured = {p: v for p, v in self.settings.items() if p in SETTINGS}
@@ -369,6 +372,7 @@ class PA2Reader(threading.Thread):
                 if self.state.connected:
                     self.state.reconnects += 1
                 self.state.connected = False
+                self.state.capture_armed = None
             time.sleep(backoff)
             backoff = min(backoff * 2, 60)
 
@@ -563,8 +567,9 @@ class PA2Reader(threading.Thread):
         if changed:
             st.capture_armed = None          # an edit beat the capture
         elif cmd == "subr" or previous is not False:
-            if cmd == "set":
-                st.last_recall = now         # recall or store: flag cleared
+            # Deliberately not marked as a recall: a store clears the flag
+            # too, and the edit it saved must stay in the audit trail. A
+            # recall announces itself through CurrentPreset instead.
             st.arm_capture(now)
 
 

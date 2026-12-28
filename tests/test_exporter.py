@@ -770,3 +770,35 @@ def test_a_value_re_sent_unchanged_is_not_an_edit(reader, clock):
     settle(clock, reader)
     assert value(reader.state, "pa2_settings_changes_total",
                  module="Limiter") == 0
+
+
+def test_an_edit_stored_right_away_is_still_an_edit(reader, clock, caplog):
+    """A store clears `Changed` just as a recall does, but it is not one: the
+    edit it saved must still be counted and logged, not folded into a
+    recall and dropped."""
+    start_session(reader)
+    settle(clock, reader)
+    with caplog.at_level(logging.INFO, logger="pa2_exporter"):
+        push(reader, "set", THRESH, "-20.5dB", -20.5)
+        flag(reader, "set", True)
+        clock[0] += 1                                 # inside the settle time
+        flag(reader, "set", False)                    # stored
+        settle(clock, reader)
+    st = reader.state
+    assert value(st, "pa2_settings_changes_total", module="Limiter") == 1
+    assert ("parameter=Threshold old=-21.0dB new=-20.5dB reference=-21.0dB"
+            in caplog.text)
+    assert "stored preset differs from its last reference" in caplog.text
+    assert value(st, "pa2_limiter_threshold_reference_db", band="low") == -20.5
+
+
+def test_a_session_lost_mid_recall_takes_no_reference(reader, clock):
+    """Values from a recall that was cut off half way are not the preset."""
+    start_session(reader)
+    settle(clock, reader)
+    push(reader, "set", PRESET, "66", 66)
+    push(reader, "set", THRESH, "-20.0dB", -20.0)   # HPF never arrives
+    with reader.state.lock:
+        reader.state.connected = False
+    settle(clock, reader)                            # scrapes continue
+    assert 66 not in reader.state.references
