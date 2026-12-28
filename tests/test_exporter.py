@@ -398,6 +398,8 @@ BROKEN_ENV = [
     ("PA2_EXPORTER_PORT", "notanumber"),
     ("PA2_WINDOW_SECONDS", "abc"),
     ("PA2_LOG_LEVEL", "bogus"),
+    ("PA2_SETTLE_SECONDS", "abc"),
+    ("PA2_WATCH_ALL_MODULES", "maybe"),
 ]
 
 
@@ -483,3 +485,288 @@ def test_debug_never_logs_the_password(reader, caplog):
 def test_redact_leaves_ordinary_lines_alone():
     line = r'sub "\\Preset\InputMeters\SV\LeftInput\*"'
     assert ex.redact(line) == line
+
+
+# --- settings audit ---------------------------------------------------------
+#
+# Lines below are shaped like those recorded from a real PA2 on 2026-12-28:
+# per-parameter subscriptions answer in four fields (display, raw, percent,
+# raw), module-wide ones push the display form only.
+
+THRESH = r"\\Preset\Low Outputs Limiter\SV\Threshold"
+HPF = r"\\Preset\Crossover\SV\Band_2_HPFrequency"
+CHANGED = r"\\Storage\Presets\SV\Changed"
+
+
+def push(reader, cmd, path, display, raw):
+    reader.handle_line(
+        rf'{cmd} "{path}\*" "{display}" "{raw}" "50%" "{raw}"')
+
+
+def flag(reader, cmd, changed):
+    push(reader, cmd, CHANGED, "Changed" if changed else "Unchanged",
+         1 if changed else 0)
+
+
+def start_session(reader, changed=False):
+    push(reader, "subr", PRESET, "12", 12)
+    flag(reader, "subr", changed)
+    push(reader, "subr", THRESH, "-21.0dB", -21.0)
+    push(reader, "subr", HPF, "40Hz", 40.000002)
+
+
+def settle(clock, reader):
+    clock[0] += 3
+    collect(reader.state)          # a scrape resolves whatever has settled
+
+
+def names(state):
+    return {name for name, _ in collect(state)}
+
+
+def test_audited_settings_are_exported_live(reader):
+    start_session(reader)
+    st = reader.state
+    assert value(st, "pa2_limiter_threshold_db", band="low") == -21.0
+    assert value(st, "pa2_crossover_hp_frequency_hz",
+                 band="2") == pytest.approx(40.0, abs=1e-3)
+    assert value(st, "pa2_settings_changes_total", module="Limiter") == 0
+
+
+def test_reference_is_taken_only_once_things_are_quiet(reader, clock):
+    start_session(reader)
+    clock[0] += 1
+    assert value(reader.state, "pa2_reference_known") == 0
+    settle(clock, reader)
+    st = reader.state
+    assert value(st, "pa2_reference_known") == 1
+    assert value(st, "pa2_limiter_threshold_reference_db", band="low") == -21.0
+    assert value(st, "pa2_setting_deviates", module="Low Outputs Limiter",
+                 parameter="Threshold") == 0
+
+
+def test_edit_is_counted_logged_and_flagged(reader, clock, caplog):
+    start_session(reader)
+    settle(clock, reader)
+    with caplog.at_level(logging.INFO, logger="pa2_exporter"):
+        push(reader, "set", THRESH, "-20.5dB", -20.5)
+        flag(reader, "set", True)
+        assert value(reader.state, "pa2_settings_changes_total",
+                     module="Limiter") == 0          # not settled yet
+        settle(clock, reader)
+    st = reader.state
+    assert value(st, "pa2_settings_changes_total", module="Limiter") == 1
+    assert ('setting changed: preset=12 module="Low Outputs Limiter" '
+            'parameter=Threshold old=-21.0dB new=-20.5dB reference=-21.0dB'
+            in caplog.text)
+    assert value(st, "pa2_setting_deviates", module="Low Outputs Limiter",
+                 parameter="Threshold") == 1
+    # The edit must not have leaked into the reference.
+    assert value(st, "pa2_limiter_threshold_reference_db", band="low") == -21.0
+
+
+def test_edit_before_the_capture_settles_abandons_it(reader, clock):
+    """The edited value arrives before `Changed` flips; it must not become
+    the reference just because the flag still read Unchanged for a moment."""
+    start_session(reader)
+    clock[0] += 1
+    push(reader, "set", THRESH, "-20.5dB", -20.5)
+    flag(reader, "set", True)
+    settle(clock, reader)
+    assert value(reader.state, "pa2_reference_known") == 0
+
+
+def test_a_slider_drag_is_one_edit(reader, clock, caplog):
+    start_session(reader)
+    settle(clock, reader)
+    with caplog.at_level(logging.INFO, logger="pa2_exporter"):
+        for v in (-20.9, -20.7, -20.5):
+            push(reader, "set", THRESH, f"{v}dB", v)
+            clock[0] += 0.2
+        settle(clock, reader)
+    assert value(reader.state, "pa2_settings_changes_total",
+                 module="Limiter") == 1
+    assert "old=-21.0dB new=-20.5dB reference=-21.0dB steps=3" in caplog.text
+
+
+def test_a_recall_burst_is_not_an_edit(reader, clock, caplog):
+    """A recall pushes every value; whichever order the lines come in, the
+    values that arrive with it are the preset, not somebody's knob."""
+    start_session(reader)
+    settle(clock, reader)
+    with caplog.at_level(logging.INFO, logger="pa2_exporter"):
+        push(reader, "set", THRESH, "-20.0dB", -20.0)   # before the preset line
+        push(reader, "set", PRESET, "66", 66)
+        push(reader, "set", HPF, "45Hz", 45.0)
+        settle(clock, reader)
+    st = reader.state
+    assert value(st, "pa2_settings_changes_total", module="Limiter") == 0
+    assert value(st, "pa2_settings_changes_total", module="Crossover") == 0
+    assert "preset recalled: preset=66 settings_loaded=2" in caplog.text
+    assert "setting changed" not in caplog.text
+    # Still Unchanged after the recall, so preset 66 now has a reference.
+    assert value(st, "pa2_limiter_threshold_reference_db", band="low") == -20.0
+
+
+def test_clearing_the_flag_retakes_the_reference(reader, clock, caplog):
+    """Changed going back to Unchanged without new values is a store: the
+    stored preset now holds the edited values, and that is worth a warning."""
+    start_session(reader)
+    settle(clock, reader)
+    push(reader, "set", THRESH, "-20.5dB", -20.5)
+    flag(reader, "set", True)
+    settle(clock, reader)
+    with caplog.at_level(logging.INFO, logger="pa2_exporter"):
+        flag(reader, "set", False)
+        settle(clock, reader)
+    st = reader.state
+    assert value(st, "pa2_limiter_threshold_reference_db", band="low") == -20.5
+    assert value(st, "pa2_setting_deviates", module="Low Outputs Limiter",
+                 parameter="Threshold") == 0
+    assert ('stored preset differs from its last reference: preset=12 '
+            'module="Low Outputs Limiter" parameter=Threshold old=-21.0dB '
+            'new=-20.5dB' in caplog.text)
+
+
+def test_session_starting_modified_has_no_reference(reader, clock):
+    start_session(reader, changed=True)
+    settle(clock, reader)
+    snapshot = names(reader.state)
+    assert value(reader.state, "pa2_reference_known") == 0
+    assert "pa2_setting_deviates" not in snapshot
+    assert "pa2_limiter_threshold_reference_db" not in snapshot
+    assert "pa2_limiter_threshold_db" in snapshot
+
+
+def test_reference_survives_a_reconnect(reader, clock):
+    """It describes the device's storage, not the session."""
+    start_session(reader)
+    settle(clock, reader)
+    with reader.state.lock:
+        reader.state.forget_device_state()
+    push(reader, "subr", PRESET, "12", 12)
+    flag(reader, "subr", True)
+    push(reader, "subr", THRESH, "-20.5dB", -20.5)
+    settle(clock, reader)
+    assert value(reader.state, "pa2_setting_deviates",
+                 module="Low Outputs Limiter", parameter="Threshold") == 1
+
+
+def test_pending_edits_are_resolved_when_the_session_drops(reader):
+    start_session(reader)
+    push(reader, "set", THRESH, "-20.5dB", -20.5)
+    with reader.state.lock:
+        reader.state.forget_device_state()
+    assert value(reader.state, "pa2_settings_changes_total",
+                 module="Limiter") == 1
+
+
+def test_disconnected_hides_audited_settings(reader, clock):
+    start_session(reader)
+    settle(clock, reader)
+    with reader.state.lock:
+        reader.state.connected = False
+    assert not {"pa2_limiter_threshold_db", "pa2_setting_deviates",
+                "pa2_reference_known"} & names(reader.state)
+
+
+def test_limiter_switched_off_is_an_audited_edit(reader, clock):
+    path = r"\\Preset\High Outputs Limiter\SV\Limiter"
+    push(reader, "subr", path, "On", 1)
+    push(reader, "set", path, "Off", 0)
+    settle(clock, reader)
+    st = reader.state
+    assert value(st, "pa2_limiter_enabled", band="high") == 0
+    assert value(st, "pa2_settings_changes_total", module="Limiter") == 1
+
+
+def test_device_edit_counter(reader):
+    push(reader, "subr", r"\\Storage\Presets\SV\StoreCount", "0", 0)
+    push(reader, "set", r"\\Storage\Presets\SV\StoreCount", "1", 1)
+    assert value(reader.state, "pa2_device_edit_count") == 1
+
+
+def test_preset_command_is_logged(reader, caplog):
+    with caplog.at_level(logging.INFO, logger="pa2_exporter"):
+        push(reader, "subr", r"\\Storage\Presets\SV\Store", "1", 1)
+        assert caplog.text == ""                     # initial read-back
+        push(reader, "set", r"\\Storage\Presets\SV\Store", "12", 12)
+    assert "preset command: Store=12" in caplog.text
+
+
+def test_watched_module_edit_is_counted(reader, clock, caplog):
+    with caplog.at_level(logging.INFO, logger="pa2_exporter"):
+        reader.handle_line(r'set "\\Preset\StereoGEQ\SV\Band_5_Gain" "-1.0dB"')
+        # Meters inside a watched module are not edits.
+        reader.handle_line(r'set "\\Preset\Compressor\SV\ThresholdMeter" "Over"')
+        settle(clock, reader)
+    assert value(reader.state, "pa2_settings_changes_total",
+                 module="StereoGEQ") == 1
+    assert ("setting changed: preset=None module=StereoGEQ parameter=Band_5_Gain"
+            " old=? new=-1.0dB" in caplog.text)
+    assert ("pa2_settings_changes_total",
+            frozenset({("module", "Compressor")})) in collect(reader.state)
+    assert value(reader.state, "pa2_settings_changes_total",
+                 module="Compressor") == 0
+
+
+class ScriptedConnection(FakeSocket):
+    """A socket that replays a greeting and login, then hangs up."""
+
+    def __init__(self, lines):
+        super().__init__()
+        self.script = [line.encode() + b"\r\n" for line in lines]
+
+    def settimeout(self, _):
+        pass
+
+    def recv(self, _):
+        return self.script.pop(0) if self.script else b""
+
+    def close(self):
+        pass
+
+
+@pytest.mark.parametrize("watch", [False, True])
+def test_module_wide_subscriptions_are_opt_in(monkeypatch, watch):
+    conn = ScriptedConnection(["HiQnet Console",
+                               "connect logged in as administrator"])
+    monkeypatch.setattr(ex.socket, "create_connection", lambda *a, **k: conn)
+    r = ex.PA2Reader(ex.State(window=15.0), "192.0.2.10", 19272, "secret",
+                     watch_all_modules=watch)
+    with pytest.raises(ConnectionError):
+        r.session()
+    wildcard = [s for s in conn.sent if s.endswith('\\SV\\*"')]
+    assert bool(wildcard) is watch
+    assert not any("RoomEQ" in s or "Meters" in s for s in wildcard)
+    # The audited settings are subscribed either way.
+    assert f'sub "{THRESH}\\*"' in conn.sent
+
+
+def test_recalling_the_loaded_preset_again_is_not_an_edit(reader, clock, caplog):
+    """Same number, so nothing changes on the preset gauge — but every value
+    is reloaded, and that must not read as one edit per setting."""
+    start_session(reader)
+    settle(clock, reader)
+    push(reader, "set", THRESH, "-20.5dB", -20.5)
+    flag(reader, "set", True)
+    settle(clock, reader)
+    with caplog.at_level(logging.INFO, logger="pa2_exporter"):
+        push(reader, "set", PRESET, "12", 12)
+        push(reader, "set", THRESH, "-21.0dB", -21.0)
+        push(reader, "set", HPF, "40Hz", 40.000002)
+        flag(reader, "set", False)
+        settle(clock, reader)
+    assert value(reader.state, "pa2_settings_changes_total",
+                 module="Limiter") == 1              # only the real edit
+    assert "setting changed" not in caplog.text
+    assert "preset recalled: preset=12 settings_loaded=2" in caplog.text
+
+
+def test_a_value_re_sent_unchanged_is_not_an_edit(reader, clock):
+    start_session(reader)
+    settle(clock, reader)
+    push(reader, "set", THRESH, "-21.0dB", -21.0)
+    settle(clock, reader)
+    assert value(reader.state, "pa2_settings_changes_total",
+                 module="Limiter") == 0

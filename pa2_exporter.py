@@ -20,6 +20,11 @@ Configuration (env var / flag):
   PA2_EXPORTER_PORT / --listen-port  metrics listen port (default 10049)
   PA2_WINDOW_SECONDS / --window    rolling stats window (default 15)
   PA2_LOG_LEVEL / --log-level      debug, info, warning or error (default info)
+  PA2_SETTLE_SECONDS / --settle    quiet time before edits are resolved and a
+                                   stored-preset reference is taken (default 2)
+  PA2_WATCH_ALL_MODULES / --watch-all-modules
+                                   also count edits in every other static module
+                                   (default off)
 """
 
 import argparse
@@ -81,8 +86,6 @@ for _b in BANDS:
     # limiter flickering between under and knee reported a coin flip.
     FLUID[rf"\\Preset\{_b} Outputs Limiter\SV\ThresholdMeter"] = (
         "limiter_state", (_b.lower(),))
-    STATE[rf"\\Preset\{_b} Outputs Limiter\SV\Limiter"] = (
-        "limiter_enabled", (_b.lower(),), "Limiter")
 
 FLUID[r"\\Preset\Compressor\SV\GainReductionMeter"] = ("compressor_gr", ())
 FLUID[r"\\Preset\Compressor\SV\ThresholdMeter"] = ("compressor_state", ())
@@ -91,10 +94,58 @@ STATE[r"\\Preset\Afs\SV\AFS"] = ("afs_enabled", (), "Afs")
 STATE[r"\\Preset\Afs\SV\NumFilters"] = ("afs_filters", (), None)
 STATE[r"\\Storage\Presets\SV\Changed"] = ("preset_modified", (), "Presets")
 
+DEFAULT_SETTLE = 2.0
+
+CHANGED_PATH = r"\\Storage\Presets\SV\Changed"
+
+# Audited settings: path -> (kind, labels, module, parameter, counter module).
+# The values that decide how loud and how low a system can go. Each is
+# exported live, compared against the stored preset (see State.tick), and
+# every edit is logged. Limiter bands keep the device's names, like the other
+# limiter metrics; crossover bands are numbered, because which band feeds
+# which box is the user's wiring, not the device's.
+SETTINGS = {}
+for _b in BANDS:
+    _mod = f"{_b} Outputs Limiter"
+    for _param, _kind in (("Limiter", "limiter_enabled"),
+                          ("Threshold", "limiter_threshold"),
+                          ("OverEasy", "limiter_overeasy"),
+                          ("MaxInputLevel", "limiter_max_input_level")):
+        SETTINGS[rf"\\Preset\{_mod}\SV\{_param}"] = (
+            _kind, (_b.lower(),), _mod, _param, "Limiter")
+for _n in (1, 2, 3):
+    for _param, _kind in (("HPFrequency", "crossover_hp_frequency"),
+                          ("HPType", "crossover_hp_type"),
+                          ("LPFrequency", "crossover_lp_frequency"),
+                          ("LPType", "crossover_lp_type"),
+                          ("Gain", "crossover_gain"),
+                          ("Polarity", "crossover_polarity_inverted")):
+        SETTINGS[rf"\\Preset\Crossover\SV\Band_{_n}_{_param}"] = (
+            _kind, (str(_n),), "Crossover", f"Band_{_n}_{_param}", "Crossover")
+
 CLIPS = {rf"\\Preset\InputMeters\SV\{_ch}InputClip": _ch.lower() for _ch in CHANNELS}
 PRESET_PATH = r"\\Storage\Presets\SV\CurrentPreset"
+# The device's own edit counter: 0 after power-on, +1 per edit, and — unlike
+# `Changed` — it keeps counting after the first edit.
+EDIT_COUNT_PATH = r"\\Storage\Presets\SV\StoreCount"
+# Preset commands, logged when somebody issues one.
+PRESET_COMMANDS = {r"\\Storage\Presets\SV\Store": "Store",
+                   r"\\Storage\Presets\SV\Recall": "Recall",
+                   r"\\Storage\Presets\SV\ReloadPreset": "ReloadPreset"}
 
-SUB_PATHS = list(FLUID) + list(STATE) + list(CLIPS) + [PRESET_PATH]
+SUB_PATHS = (list(FLUID) + list(STATE) + list(SETTINGS) + list(CLIPS)
+             + [PRESET_PATH, EDIT_COUNT_PATH] + list(PRESET_COMMANDS))
+
+# Opt-in (--watch-all-modules): module-wide subscriptions that catch an edit
+# to any parameter, not just the audited ones. The device answers these with
+# an empty `subr` and pushes changes in display form only, so they feed the
+# change counter and the log, never a gauge. Left out: the meter modules (they
+# push constantly), RoomEQ (kilobyte-long curve arrays), Afs (its filters move
+# by themselves) and the modules already covered parameter by parameter.
+WATCH_MODULES = ("StereoMixer", "StereoGEQ", "SubharmonicSynth", "Compressor",
+                 "Back Line Delay", "SignalGenerator",
+                 "High Outputs PEQ", "Mid Outputs PEQ", "Low Outputs PEQ",
+                 "High Outputs Delay", "Mid Outputs Delay", "Low Outputs Delay")
 
 INFO_GETS = [r"\\Node\AT\Instance_Name", r"\\Node\AT\Software_Version"]
 
@@ -108,6 +159,16 @@ CONNECT_PASSWORD = re.compile(r'^(connect\s+\S+\s+")[^"]*(")')
 def redact(line):
     """Mask the password in a connect line; every other line is safe as-is."""
     return CONNECT_PASSWORD.sub(r"\1********\2", line)
+
+
+def quote(value):
+    """Quote a log field value if it contains spaces (module names do)."""
+    return f'"{value}"' if " " in value else value
+
+
+def values_equal(a, b):
+    """Device floats come back as 40.000002 for 40.0; compare with tolerance."""
+    return abs(a - b) <= 1e-3
 
 
 log = logging.getLogger("pa2_exporter")
@@ -127,9 +188,10 @@ def configure_logging(level):
 class State:
     """Shared metric state; every access goes through `lock`."""
 
-    def __init__(self, window):
+    def __init__(self, window, settle=DEFAULT_SETTLE):
         self.lock = threading.Lock()
         self.window = window
+        self.settle = settle
         self.connected = False
         self.reconnects = 0
         self.last_push = None
@@ -139,12 +201,120 @@ class State:
         self.clip_total = {ch.lower(): 0 for ch in CHANNELS}
         self.clip_last = {}
         self.settings_changes = defaultdict(int, {
-            m: 0 for m in ("OutputGains", "Limiter", "Compressor", "Afs", "Presets")})
+            m: 0 for m in ("OutputGains", "Limiter", "Crossover", "Compressor",
+                           "Afs", "Presets")})
         self.preset_changes = 0
         self.preset_number = None
         self.preset_name = None
         self.instance_name = None
         self.firmware = None
+        # Audited settings, current session: path -> (raw value, display).
+        self.settings = {}
+        # Last display value of watched (module-wide) parameters.
+        self.watched = {}
+        self.edit_count = None
+        self.changed = None                 # device `Changed` flag, as bool
+        # The stored preset, as last seen: preset number -> {path: (raw,
+        # display)}. Survives reconnects — it describes the device's storage,
+        # not the session — but not a restart: there is no on-disk state.
+        self.references = {}
+        self.capture_armed = None           # time a reference capture was armed
+        # Edits waiting for the burst to settle: path -> dict. A recall pushes
+        # every value at once; only once things are quiet can we tell a recall
+        # from somebody turning a knob, whichever order the lines arrived in.
+        self.pending = {}
+        self.last_setting_push = None
+        self.last_recall = None
+
+    def note_setting_push(self, now):
+        self.last_setting_push = now
+
+    def arm_capture(self, now):
+        self.capture_armed = now
+        self.last_setting_push = now
+
+    def quiet(self, now):
+        return (self.last_setting_push is None
+                or now - self.last_setting_push >= self.settle)
+
+    def tick(self, now, force=False):
+        """Resolve pending edits and reference captures once the burst settles.
+
+        Caller holds the lock. Called on every push and every scrape; cheap
+        when there is nothing to do.
+        """
+        if not (self.pending or self.capture_armed is not None):
+            return
+        if not force and not self.quiet(now):
+            return
+        self.flush_pending()
+        if self.capture_armed is not None and not force:
+            self.capture_reference()
+
+    def flush_pending(self):
+        if not self.pending:
+            return
+        first = min(p["first"] for p in self.pending.values())
+        recalled = (self.last_recall is not None
+                    and self.last_recall >= first - self.settle)
+        if recalled:
+            log.info("preset recalled: preset=%s settings_loaded=%d",
+                     self.preset_number, len(self.pending))
+        else:
+            for path, p in sorted(self.pending.items()):
+                if p["old"] == p["new"] and p["steps"] == 1:
+                    # Re-sent, not changed: nothing was edited.
+                    log.debug("setting re-sent unchanged: %s", path)
+                    continue
+                self.settings_changes[p["counter"]] += 1
+                ref = self.references.get(self.preset_number, {}).get(path)
+                log.info(
+                    "setting changed: preset=%s module=%s parameter=%s "
+                    "old=%s new=%s%s%s",
+                    self.preset_number, quote(p["module"]), p["parameter"],
+                    p["old"], p["new"],
+                    f" reference={ref[1]}" if ref else "",
+                    f" steps={p['steps']}" if p["steps"] > 1 else "")
+        self.pending.clear()
+
+    def capture_reference(self):
+        """Remember the audited settings as the stored state of this preset.
+
+        Only valid while the device says nothing was edited since the last
+        recall or store (`Changed` = Unchanged): then live equals stored.
+        """
+        armed, self.capture_armed = self.capture_armed, None
+        if self.changed is not False or self.preset_number is None:
+            log.debug("reference capture armed at %s abandoned", armed)
+            return
+        captured = {p: v for p, v in self.settings.items() if p in SETTINGS}
+        if not captured:
+            return
+        old = self.references.get(self.preset_number)
+        if old is not None:
+            for path in sorted(set(old) & set(captured)):
+                if not values_equal(old[path][0], captured[path][0]):
+                    _, _, module, param, _ = SETTINGS[path]
+                    log.warning(
+                        "stored preset differs from its last reference: "
+                        "preset=%s module=%s parameter=%s old=%s new=%s",
+                        self.preset_number, quote(module), param,
+                        old[path][1], captured[path][1])
+        self.references[self.preset_number] = captured
+        log.info("reference captured: preset=%s settings=%d",
+                 self.preset_number, len(captured))
+
+    def add_pending(self, now, path, module, parameter, counter, old, new):
+        p = self.pending.get(path)
+        if p is None:
+            self.pending[path] = {"first": now, "module": module,
+                                  "parameter": parameter, "counter": counter,
+                                  "old": old if old is not None else "?",
+                                  "new": new, "steps": 1}
+        else:
+            p["new"] = new
+            p["steps"] += 1
+        self.note_setting_push(now)
 
     def forget_device_state(self):
         """Drop everything the previous session told us. Caller holds the lock.
@@ -157,11 +327,19 @@ class State:
         under some preset recalled hours ago.
 
         Counters are deliberately untouched: they are cumulative and describe
-        the exporter's own history, not the device's current state.
+        the exporter's own history, not the device's current state. So are
+        the stored-preset references, which describe the device's storage.
+        Edits still waiting to settle are resolved now, as of what was seen.
         """
+        self.tick(time.time(), force=True)
+        self.capture_armed = None
         self.windows.clear()
         self.fluid_last.clear()
         self.gauges.clear()
+        self.settings.clear()
+        self.watched.clear()
+        self.edit_count = None
+        self.changed = None
 
 
 class PA2Reader(threading.Thread):
@@ -169,12 +347,13 @@ class PA2Reader(threading.Thread):
 
     daemon = True
 
-    def __init__(self, state, host, port, password):
+    def __init__(self, state, host, port, password, watch_all_modules=False):
         super().__init__(name="pa2-reader")
         self.state = state
         self.host = host
         self.port = port
         self.password = password
+        self.watch_all_modules = watch_all_modules
 
     def run(self):
         backoff = 5
@@ -209,6 +388,9 @@ class PA2Reader(threading.Thread):
                 self.send_line(f'get "{path}"')
             for path in SUB_PATHS:
                 self.send_line(f'sub "{path}\\*"')
+            if self.watch_all_modules:
+                for module in WATCH_MODULES:
+                    self.send_line(f'sub "\\\\Preset\\{module}\\SV\\*"')
             with self.state.lock:
                 self.state.forget_device_state()
                 self.state.connected = True
@@ -251,6 +433,23 @@ class PA2Reader(threading.Thread):
             self.handle_get(fields[0], fields[1])
         elif cmd in ("subr", "set") and len(fields) >= 3:
             self.handle_push(cmd, fields)
+        elif cmd == "set" and len(fields) == 2:
+            # Display-only form: a push for a module-wide subscription.
+            self.handle_watched(fields[0], fields[1])
+
+    def handle_watched(self, path, display):
+        parts = path.split("\\")
+        if len(parts) < 6 or "Meter" in parts[-1]:
+            return
+        if path in SETTINGS or path in STATE or path in FLUID:
+            return                  # covered by its own subscription
+        module, parameter = parts[3], parts[-1]
+        now = time.time()
+        st = self.state
+        with st.lock:
+            old = st.watched.get(path)
+            st.watched[path] = display
+            st.add_pending(now, path, module, parameter, module, old, display)
 
     def handle_get(self, path, value):
         with self.state.lock:
@@ -287,8 +486,18 @@ class PA2Reader(threading.Thread):
                 if val >= 1 and st.clip_last.get(ch, 0) < 1:
                     st.clip_total[ch] += 1
                 st.clip_last[ch] = val
+            elif path in SETTINGS:
+                self.apply_setting(st, now, cmd, path, fields[1], val)
             elif path == PRESET_PATH:
                 number = int(val)
+                st.note_setting_push(now)
+                if cmd == "set":
+                    # Any push here is a recall, including of the preset that
+                    # is already loaded — which reloads every value just the
+                    # same, and must not read as thirty edits.
+                    st.last_recall = now
+                    log.info("preset recall: preset=%s previous=%s",
+                             number, st.preset_number)
                 if number != st.preset_number:
                     if cmd == "set":
                         st.preset_changes += 1
@@ -296,13 +505,67 @@ class PA2Reader(threading.Thread):
                     st.preset_number = number
                     st.preset_name = None
                     fetch_name = number
+                # A recall from a clean state to a clean state never moves
+                # `Changed`, so the preset change itself has to arm a capture.
+                st.arm_capture(now)
+            elif path == EDIT_COUNT_PATH:
+                st.edit_count = val
+            elif path in PRESET_COMMANDS:
+                if cmd == "set":
+                    name = PRESET_COMMANDS[path]
+                    st.note_setting_push(now)
+                    if name != "Store":
+                        st.last_recall = now
+                    log.info("preset command: %s=%s", name, fields[1])
             elif path in STATE:
+                if path == CHANGED_PATH:
+                    self.apply_changed_flag(st, now, cmd, val)
                 kind, labels, module = STATE[path]
                 st.gauges[(kind, labels)] = val
-                if cmd == "set" and module:
-                    st.settings_changes[module] += 1
+                if cmd == "set":
+                    st.note_setting_push(now)
+                    if module:
+                        st.settings_changes[module] += 1
+            st.tick(now)
         if fetch_name is not None:
             self.send_line(f'get "\\\\Storage\\Presets\\SV\\Name_{fetch_name}"')
+
+    @staticmethod
+    def apply_setting(st, now, cmd, path, display, val):
+        """An audited setting: update it, and queue a `set` as a possible edit.
+
+        The reference is deliberately not touched here. On the device the
+        edited value arrives a few milliseconds *before* `Changed` flips, so
+        refreshing the reference from pushes while the flag still reads
+        Unchanged would swallow exactly the edit we are watching for.
+        """
+        old = st.settings.get(path)
+        st.settings[path] = (val, display)
+        if cmd == "set":
+            _, _, module, parameter, counter = SETTINGS[path]
+            st.add_pending(now, path, module, parameter, counter,
+                           old[1] if old else None, display)
+        else:
+            st.note_setting_push(now)
+
+    @staticmethod
+    def apply_changed_flag(st, now, cmd, val):
+        """Track `Changed`; a clean state is when the stored preset is readable.
+
+        Unchanged means nothing was edited since the last recall or store, so
+        the live values *are* the stored preset — the only moment the device
+        lets us read it without a recall of our own. Changed latches on the
+        first edit and says nothing about later ones; the edit counter and the
+        per-setting subscriptions cover those.
+        """
+        changed = val >= 0.5
+        previous, st.changed = st.changed, changed
+        if changed:
+            st.capture_armed = None          # an edit beat the capture
+        elif cmd == "subr" or previous is not False:
+            if cmd == "set":
+                st.last_recall = now         # recall or store: flag cleared
+            st.arm_capture(now)
 
 
 FLUID_FAMILIES = {
@@ -326,12 +589,52 @@ STATE_FAMILIES = {
                     ["band", "channel"]),
     "output_muted": ("pa2_output_muted", "Output mute (1=muted)",
                      ["band", "channel"]),
-    "limiter_enabled": ("pa2_limiter_enabled", "Limiter enabled (1=on)", ["band"]),
     "compressor_enabled": ("pa2_compressor_enabled", "Compressor enabled (1=on)", []),
     "afs_enabled": ("pa2_afs_enabled", "AFS feedback suppression enabled (1=on)", []),
     "afs_filters": ("pa2_afs_filters_active", "AFS filters currently set", []),
     "preset_modified": ("pa2_preset_modified",
                         "Preset has unsaved changes (1=modified)", []),
+}
+
+# Audited settings: kind -> (live metric, reference metric, help, labels).
+# The reference metric carries the value stored in the loaded preset.
+SETTING_FAMILIES = {
+    "limiter_enabled": (
+        "pa2_limiter_enabled", "pa2_limiter_enabled_reference",
+        "Limiter enabled (1=on)", ["band"]),
+    "limiter_threshold": (
+        "pa2_limiter_threshold_db", "pa2_limiter_threshold_reference_db",
+        "Limiter threshold (dB)", ["band"]),
+    "limiter_overeasy": (
+        "pa2_limiter_overeasy", "pa2_limiter_overeasy_reference",
+        "Limiter OverEasy soft knee (0=hard knee, 10=softest)", ["band"]),
+    "limiter_max_input_level": (
+        "pa2_limiter_max_input_level_db",
+        "pa2_limiter_max_input_level_reference_db",
+        "Limiter maximum input level (dB)", ["band"]),
+    "crossover_hp_frequency": (
+        "pa2_crossover_hp_frequency_hz",
+        "pa2_crossover_hp_frequency_reference_hz",
+        "Crossover band high-pass frequency (Hz)", ["band"]),
+    "crossover_hp_type": (
+        "pa2_crossover_hp_type", "pa2_crossover_hp_type_reference",
+        "Crossover band high-pass filter type (device code, 7=BW 48)",
+        ["band"]),
+    "crossover_lp_frequency": (
+        "pa2_crossover_lp_frequency_hz",
+        "pa2_crossover_lp_frequency_reference_hz",
+        "Crossover band low-pass frequency (Hz; 20100 = Out)", ["band"]),
+    "crossover_lp_type": (
+        "pa2_crossover_lp_type", "pa2_crossover_lp_type_reference",
+        "Crossover band low-pass filter type (device code, 7=BW 48)",
+        ["band"]),
+    "crossover_gain": (
+        "pa2_crossover_gain_db", "pa2_crossover_gain_reference_db",
+        "Crossover band gain (dB)", ["band"]),
+    "crossover_polarity_inverted": (
+        "pa2_crossover_polarity_inverted",
+        "pa2_crossover_polarity_inverted_reference",
+        "Crossover band polarity (1=inverted)", ["band"]),
 }
 
 
@@ -343,7 +646,11 @@ class PA2Collector:
         st = self.state
         now = time.time()
         with st.lock:
+            st.tick(now)
             connected = st.connected
+            settings = dict(st.settings)
+            reference = st.references.get(st.preset_number)
+            edit_count = st.edit_count
             reconnects = st.reconnects
             last_push = st.last_push
             # Quiet meters (e.g. gain reduction parked at 0) stop pushing;
@@ -427,7 +734,48 @@ class PA2Collector:
             states[kind].add_metric(list(labels), val)
         yield from states.values()
 
+        yield from self.settings_families(settings, reference)
+        if edit_count is not None:
+            yield GaugeMetricFamily(
+                "pa2_device_edit_count",
+                "Edits since the device was powered on (device counter)",
+                value=edit_count)
+
         yield from self.counters(clip_total, settings_changes, preset_changes)
+
+    @staticmethod
+    def settings_families(settings, reference):
+        """Live audited settings, their stored values, and where they differ.
+
+        Reference series exist only for settings the device serves right now,
+        so a band the loaded preset does not use cannot linger as a reference
+        with no live value beside it.
+        """
+        live, ref = {}, {}
+        for kind, (name, ref_name, doc, labels) in SETTING_FAMILIES.items():
+            live[kind] = GaugeMetricFamily(name, doc, labels=labels)
+            ref[kind] = GaugeMetricFamily(
+                ref_name, f"{doc}, as stored in the loaded preset",
+                labels=labels)
+        deviates = GaugeMetricFamily(
+            "pa2_setting_deviates",
+            "Audited setting differs from the stored preset (1=differs)",
+            labels=["module", "parameter"])
+        for path, (val, _) in sorted(settings.items()):
+            kind, labels, module, parameter, _ = SETTINGS[path]
+            live[kind].add_metric(list(labels), val)
+            if reference and path in reference:
+                stored = reference[path][0]
+                ref[kind].add_metric(list(labels), stored)
+                deviates.add_metric([module, parameter],
+                                    0.0 if values_equal(val, stored) else 1.0)
+        yield from live.values()
+        yield from ref.values()
+        yield deviates
+        yield GaugeMetricFamily(
+            "pa2_reference_known",
+            "Stored values of the loaded preset are known (1=yes)",
+            value=1.0 if reference else 0.0)
 
     @staticmethod
     def counters(clip_total, settings_changes, preset_changes):
@@ -552,6 +900,16 @@ def env_number(name, default, cast, kind):
         raise SystemExit(f"{name}: expected {kind}, got {raw!r}") from None
 
 
+def env_flag(name):
+    """Read a boolean environment variable, or fail with one readable line."""
+    raw = os.environ.get(name, "").strip().lower()
+    if raw in ("", "0", "false", "no", "off"):
+        return False
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    raise SystemExit(f"{name}: expected true or false, got {raw!r}")
+
+
 def main():
     # Every default below is resolved *after* parse_args, never while building
     # the parser. Reading a password file or parsing PA2_PORT at construction
@@ -575,6 +933,13 @@ def main():
     ap.add_argument("--window", type=float,
                     help="rolling stats window in seconds "
                          f"(env: PA2_WINDOW_SECONDS, default {DEFAULT_WINDOW:g})")
+    ap.add_argument("--settle", type=float,
+                    help="seconds of quiet before edits are resolved and a "
+                         "stored-preset reference is taken "
+                         f"(env: PA2_SETTLE_SECONDS, default {DEFAULT_SETTLE:g})")
+    ap.add_argument("--watch-all-modules", action="store_true", default=None,
+                    help="also count edits in every other static module "
+                         "(env: PA2_WATCH_ALL_MODULES, default off)")
     ap.add_argument("--log-level",
                     choices=("debug", "info", "warning", "error"),
                     help="log verbosity (env: PA2_LOG_LEVEL, default info)")
@@ -596,6 +961,11 @@ def main():
     if args.window is None:
         args.window = env_number("PA2_WINDOW_SECONDS", DEFAULT_WINDOW,
                                  float, "a number")
+    if args.settle is None:
+        args.settle = env_number("PA2_SETTLE_SECONDS", DEFAULT_SETTLE,
+                                 float, "a number")
+    if args.watch_all_modules is None:
+        args.watch_all_modules = env_flag("PA2_WATCH_ALL_MODULES")
     if args.log_level is None:
         args.log_level = os.environ.get("PA2_LOG_LEVEL", "info").lower()
         # argparse checks `choices` for values it parsed, not for a default we
@@ -610,13 +980,16 @@ def main():
 
     configure_logging(args.log_level)
 
-    state = State(args.window)
+    state = State(args.window, args.settle)
     REGISTRY.register(PA2Collector(state))
-    PA2Reader(state, args.host, args.port, args.password).start()
+    PA2Reader(state, args.host, args.port, args.password,
+              args.watch_all_modules).start()
     serve_metrics(args.listen_addr, args.listen_port)
-    log.info("pa2_exporter %s listening on %s:%s, PA2 at %s:%s, window %gs",
+    log.info("pa2_exporter %s listening on %s:%s, PA2 at %s:%s, window %gs, "
+             "settle %gs, watch all modules %s",
              __version__, args.listen_addr, args.listen_port,
-             args.host, args.port, args.window)
+             args.host, args.port, args.window, args.settle,
+             "on" if args.watch_all_modules else "off")
 
     # `docker stop` sends SIGTERM; without a handler the default disposition
     # kills us mid-scrape and exits 143. Wake up and leave cleanly instead.
