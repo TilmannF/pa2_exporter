@@ -139,8 +139,10 @@ groups:
             anyone is expected to be at the rack.
 
       - alert: PA2PresetUnsaved
-        # The front panel has been tweaked and not stored. Harmless until the
-        # next power cycle or preset recall silently discards it.
+        # The loaded preset has been edited and not stored. The edits survive a
+        # power cycle (the device restores its last state, firmware 1.2.0.1),
+        # so a rack switched off after a tweaked show comes back tweaked; the
+        # next recall discards them.
         expr: pa2_preset_modified == 1
         for: 1h
         labels:
@@ -148,5 +150,44 @@ groups:
         annotations:
           summary: "PA2 preset has unsaved changes"
           description: >-
-            The loaded preset has been modified from the front panel and not
-            stored for an hour. The edits are lost on the next recall or reboot.
+            The loaded preset has been modified and not stored for an hour. The
+            edits survive a power cycle and are lost on the next recall.
+
+      - alert: PA2SettingDeviatesFromPreset
+        # A limiter or crossover setting differs from what the loaded preset
+        # stores. Unlike pa2_preset_modified, this names the setting, and it
+        # clears when the value goes back — whether by recall or by hand.
+        # Only possible once the exporter has seen the preset unedited (see
+        # pa2_reference_known); until then the series does not exist.
+        #
+        # The minute rides out a recall: values and reference arrive within
+        # moments of each other, not in the same instant.
+        expr: pa2_setting_deviates == 1
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "PA2 {{ $labels.module }} {{ $labels.parameter }} differs from the stored preset"
+          description: >-
+            {{ $labels.module }} {{ $labels.parameter }} on the PA2 no longer
+            matches the loaded preset. The exporter log has the old and new
+            values.
+
+      - alert: PA2SettingsEdited
+        # The device counts every edit since power-on. Unlike
+        # pa2_preset_modified, which latches on the first edit and stays put,
+        # this keeps moving, so the second and third edit of a night are not
+        # invisible. It covers every module, not just the audited settings.
+        #
+        # increase() rather than delta(): the counter restarts at 0 when the
+        # device powers up, and increase() reads that as a reset, not as a
+        # negative edit.
+        expr: increase(pa2_device_edit_count[2m]) > 0
+        keep_firing_for: 10m
+        labels:
+          severity: info
+        annotations:
+          summary: "PA2 settings edited"
+          description: >-
+            Somebody edited settings on the PA2 in the last few minutes. The
+            exporter log names audited settings with their old and new values.
