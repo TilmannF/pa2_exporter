@@ -27,6 +27,17 @@ jobs:
       - run: ruff check .
       - run: pytest -q
 
+  # Branch protection requires this job, not the matrix jobs: their names carry
+  # the Python version, so every matrix change would strand a required check
+  # that never reports. always() makes a failed or cancelled matrix job fail
+  # this one instead of skipping it, because a skipped check counts as passed.
+  lint-test-ok:
+    needs: lint-test
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "${{ needs.lint-test.result }}" = success
+
   secrets:
     runs-on: ubuntu-latest
     steps:
