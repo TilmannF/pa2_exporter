@@ -772,6 +772,28 @@ def test_a_value_re_sent_unchanged_is_not_an_edit(reader, clock):
                  module="Limiter") == 0
 
 
+def test_an_edit_the_display_rounds_away_is_still_an_edit(reader, clock,
+                                                        caplog):
+    """Same display, different number: an edit, not a re-send."""
+    start_session(reader)
+    settle(clock, reader)
+    with caplog.at_level(logging.INFO, logger="pa2_exporter"):
+        push(reader, "set", HPF, "40Hz", 40.3)
+        settle(clock, reader)
+    assert value(reader.state, "pa2_settings_changes_total",
+                 module="Crossover") == 1
+    assert "old=40Hz(40) new=40Hz(40.3)" in caplog.text
+
+
+def test_a_float_wobble_on_a_re_send_is_not_an_edit(reader, clock):
+    start_session(reader)
+    settle(clock, reader)
+    push(reader, "set", HPF, "40Hz", 40.0)            # was 40.000002
+    settle(clock, reader)
+    assert value(reader.state, "pa2_settings_changes_total",
+                 module="Crossover") == 0
+
+
 def test_an_edit_stored_right_away_is_still_an_edit(reader, clock, caplog):
     """A store clears `Changed` just as a recall does, but it is not one: the
     edit it saved must still be counted and logged, not folded into a

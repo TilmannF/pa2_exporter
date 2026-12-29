@@ -265,7 +265,7 @@ class State:
                      self.preset_number, len(self.pending))
         else:
             for path, p in sorted(self.pending.items()):
-                if p["old"] == p["new"] and p["steps"] == 1:
+                if p["steps"] == 1 and self.unchanged(p):
                     # Re-sent, not changed: nothing was edited.
                     log.debug("setting re-sent unchanged: %s", path)
                     continue
@@ -275,11 +275,17 @@ class State:
                 known = (self.references.get(self.preset_number)
                          or self.superseded.get(self.preset_number) or {})
                 ref = known.get(path)
+                old, new = p["old"], p["new"]
+                if old == new and p["new_raw"] is not None:
+                    # The display rounds (2000 Hz and 2001 Hz both read
+                    # 2.00kHz); show what actually moved.
+                    old = f"{old}({p['old_raw']:g})"
+                    new = f"{new}({p['new_raw']:g})"
                 log.info(
                     "setting changed: preset=%s module=%s parameter=%s "
                     "old=%s new=%s%s%s",
                     self.preset_number, quote(p["module"]), p["parameter"],
-                    p["old"], p["new"],
+                    old, new,
                     f" reference={ref[1]}" if ref else "",
                     f" steps={p['steps']}" if p["steps"] > 1 else "")
         self.pending.clear()
@@ -315,17 +321,31 @@ class State:
         log.info("reference captured: preset=%s settings=%d",
                  self.preset_number, len(captured))
 
-    def add_pending(self, now, path, module, parameter, counter, old, new):
+    def add_pending(self, now, path, module, parameter, counter, old, new,
+                    old_raw=None, new_raw=None):
+        """Queue a pushed value as a possible edit.
+
+        old/new are display strings, for the log. Audited settings also pass
+        the raw numbers, because the display rounds: a change it hides is
+        still an edit, not a re-send.
+        """
         p = self.pending.get(path)
         if p is None:
             self.pending[path] = {"first": now, "module": module,
                                   "parameter": parameter, "counter": counter,
                                   "old": old if old is not None else "?",
-                                  "new": new, "steps": 1}
+                                  "new": new, "steps": 1,
+                                  "old_raw": old_raw, "new_raw": new_raw}
         else:
-            p["new"] = new
+            p["new"], p["new_raw"] = new, new_raw
             p["steps"] += 1
         self.note_setting_push(now)
+
+    @staticmethod
+    def unchanged(p):
+        if p["old_raw"] is not None and p["new_raw"] is not None:
+            return values_equal(p["old_raw"], p["new_raw"])
+        return p["old"] == p["new"]
 
     def forget_device_state(self):
         """Drop everything the previous session told us. Caller holds the lock.
@@ -556,7 +576,8 @@ class PA2Reader(threading.Thread):
         if cmd == "set":
             _, _, module, parameter, counter = SETTINGS[path]
             st.add_pending(now, path, module, parameter, counter,
-                           old[1] if old else None, display)
+                           old[1] if old else None, display,
+                           old[0] if old else None, val)
         else:
             st.note_setting_push(now)
 
