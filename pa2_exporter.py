@@ -263,6 +263,7 @@ class State:
         if recalled:
             log.info("preset recalled: preset=%s settings_loaded=%d",
                      self.preset_number, len(self.pending))
+            self.drop_settings_not_reloaded()
         else:
             for path, p in sorted(self.pending.items()):
                 if p["steps"] == 1 and self.unchanged(p):
@@ -289,6 +290,26 @@ class State:
                     f" reference={ref[1]}" if ref else "",
                     f" steps={p['steps']}" if p["steps"] > 1 else "")
         self.pending.clear()
+
+    def drop_settings_not_reloaded(self):
+        """Forget values the recalled preset does not have.
+
+        Presets differ in layout: one without a Mid band has no Mid limiter,
+        and the device sends nothing for it, so the previous preset's value
+        would linger as live value and reference. Absence is only telling if
+        the device re-sends values a recall leaves alone; a re-sent unchanged
+        value in this burst shows it does. Without one, keep everything.
+        """
+        if not any(self.unchanged(p) for p in self.pending.values()):
+            return
+        gone = sorted(p for p in (*self.settings, *self.watched)
+                      if p not in self.pending)
+        for path in gone:
+            self.settings.pop(path, None)
+            self.watched.pop(path, None)
+            parts = path.split("\\")
+            log.info("setting not in preset: preset=%s module=%s parameter=%s",
+                     self.preset_number, quote(parts[3]), parts[-1])
 
     def capture_reference(self):
         """Remember the audited settings as the stored state of this preset.

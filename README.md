@@ -195,6 +195,12 @@ WARNING stored preset differs from its last reference: preset=12 module="Low Out
   resolved only once the device has been quiet for `PA2_SETTLE_SECONDS`, and a
   burst that comes with a recall is logged as one recall, not as thirty edits.
   An edit made within that window after a recall is counted as part of it.
+- **Settings the new preset lacks are dropped.** A preset without a Mid band
+  has no Mid limiter, so a recall sends nothing for it. If the same burst
+  re-sent at least one unchanged value, the device evidently re-sends
+  everything, and a value it left out is dropped from the live and stored
+  metrics rather than kept from the previous preset. Without such a re-send,
+  silence proves nothing and every value is kept.
 - **Edits after the first one are visible.** `pa2_preset_modified` latches on
   the first edit and stays put. `pa2_device_edit_count` is the device's own
   counter and keeps moving, so the second and third edit of a night show up

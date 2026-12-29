@@ -608,6 +608,43 @@ def test_a_recall_burst_is_not_an_edit(reader, clock, caplog):
     assert value(st, "pa2_limiter_threshold_reference_db", band="low") == -20.0
 
 
+MID_THRESH = r"\\Preset\Mid Outputs Limiter\SV\Threshold"
+
+
+def test_a_recall_drops_settings_the_new_preset_lacks(reader, clock, caplog):
+    """A preset without a Mid band sends nothing for the Mid limiter. Once
+    the burst shows the device re-sends unchanged values, a value it did not
+    re-send belongs to the previous preset and must not linger."""
+    start_session(reader)
+    push(reader, "subr", MID_THRESH, "-19.0dB", -19.0)
+    settle(clock, reader)
+    with caplog.at_level(logging.INFO, logger="pa2_exporter"):
+        push(reader, "set", PRESET, "66", 66)
+        push(reader, "set", THRESH, "-21.0dB", -21.0)   # unchanged, re-sent
+        push(reader, "set", HPF, "45Hz", 45.0)
+        settle(clock, reader)
+    st = reader.state
+    series = collect(st)
+    mid = frozenset({("band", "mid")})
+    assert ("pa2_limiter_threshold_db", mid) not in series
+    assert ("pa2_limiter_threshold_reference_db", mid) not in series
+    assert value(st, "pa2_limiter_threshold_reference_db", band="low") == -21.0
+    assert ('setting not in preset: preset=66 module="Mid Outputs Limiter" '
+            "parameter=Threshold" in caplog.text)
+
+
+def test_a_recall_without_re_sends_keeps_what_it_did_not_send(reader, clock):
+    """If no unchanged value came back, silence proves nothing: the device
+    may send only what differs. Keep the value rather than guess."""
+    start_session(reader)
+    push(reader, "subr", MID_THRESH, "-19.0dB", -19.0)
+    settle(clock, reader)
+    push(reader, "set", PRESET, "66", 66)
+    push(reader, "set", THRESH, "-20.0dB", -20.0)
+    settle(clock, reader)
+    assert value(reader.state, "pa2_limiter_threshold_db", band="mid") == -19.0
+
+
 def test_clearing_the_flag_retakes_the_reference(reader, clock, caplog):
     """Changed going back to Unchanged without new values is a store: the
     stored preset now holds the edited values, and that is worth a warning."""
