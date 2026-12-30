@@ -522,6 +522,9 @@ class PA2Reader(threading.Thread):
             st.capture_armed = None
             # Pending edits were made before the recall: real ones, resolve.
             st.flush_pending()
+            # Watched values describe the old preset, and the module-wide
+            # subscriptions bring no new ones: unknown until the next push.
+            st.watched.clear()
             if (st.superseded_at is not None
                     and now - st.superseded_at <= st.settle
                     and st.preset_number in st.superseded):

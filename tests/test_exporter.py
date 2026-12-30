@@ -682,6 +682,24 @@ def test_a_refused_subscription_drops_cached_meters_and_states(reader):
     assert mid_series() == set()
 
 
+def test_a_watched_value_is_forgotten_on_a_recall(reader, clock, caplog):
+    """Module-wide subscriptions bring no values after a recall, so the old
+    preset's value must not make the first edit look like a re-send."""
+    geq = r"\\Preset\StereoGEQ\SV\Band_2_Gain"
+    start_session(reader)
+    reader.handle_line(f'set "{geq}" "-3.0dB"')
+    settle(clock, reader)
+    recall(reader, clock, 66, [(THRESH, "-20.0dB", -20.0)],
+           changed_before=False)
+    settle(clock, reader)
+    with caplog.at_level(logging.INFO, logger="pa2_exporter"):
+        reader.handle_line(f'set "{geq}" "-3.0dB"')      # stored 0 in 66
+        settle(clock, reader)
+    assert value(reader.state, "pa2_settings_changes_total",
+                 module="StereoGEQ") == 2
+    assert "parameter=Band_2_Gain old=? new=-3.0dB" in caplog.text
+
+
 def test_device_counted_edits_leave_out_recalls(reader, clock, caplog):
     """StoreCount steps once per edit gesture and once per recall; only the
     edits count. The session's first value is a baseline, not edits."""
