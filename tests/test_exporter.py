@@ -496,6 +496,7 @@ def test_redact_leaves_ordinary_lines_alone():
 THRESH = r"\\Preset\Low Outputs Limiter\SV\Threshold"
 HPF = r"\\Preset\Crossover\SV\Band_2_HPFrequency"
 CHANGED = r"\\Storage\Presets\SV\Changed"
+RECALL = r"\\Storage\Presets\SV\Recall"
 
 
 def push(reader, cmd, path, display, raw):
@@ -589,62 +590,6 @@ def test_a_slider_drag_is_one_edit(reader, clock, caplog):
     assert "old=-21.0dB new=-20.5dB reference=-21.0dB steps=3" in caplog.text
 
 
-def test_a_recall_burst_is_not_an_edit(reader, clock, caplog):
-    """A recall pushes every value; whichever order the lines come in, the
-    values that arrive with it are the preset, not somebody's knob."""
-    start_session(reader)
-    settle(clock, reader)
-    with caplog.at_level(logging.INFO, logger="pa2_exporter"):
-        push(reader, "set", THRESH, "-20.0dB", -20.0)   # before the preset line
-        push(reader, "set", PRESET, "66", 66)
-        push(reader, "set", HPF, "45Hz", 45.0)
-        settle(clock, reader)
-    st = reader.state
-    assert value(st, "pa2_settings_changes_total", module="Limiter") == 0
-    assert value(st, "pa2_settings_changes_total", module="Crossover") == 0
-    assert "preset recalled: preset=66 settings_loaded=2" in caplog.text
-    assert "setting changed" not in caplog.text
-    # Still Unchanged after the recall, so preset 66 now has a reference.
-    assert value(st, "pa2_limiter_threshold_reference_db", band="low") == -20.0
-
-
-MID_THRESH = r"\\Preset\Mid Outputs Limiter\SV\Threshold"
-
-
-def test_a_recall_drops_settings_the_new_preset_lacks(reader, clock, caplog):
-    """A preset without a Mid band sends nothing for the Mid limiter. Once
-    the burst shows the device re-sends unchanged values, a value it did not
-    re-send belongs to the previous preset and must not linger."""
-    start_session(reader)
-    push(reader, "subr", MID_THRESH, "-19.0dB", -19.0)
-    settle(clock, reader)
-    with caplog.at_level(logging.INFO, logger="pa2_exporter"):
-        push(reader, "set", PRESET, "66", 66)
-        push(reader, "set", THRESH, "-21.0dB", -21.0)   # unchanged, re-sent
-        push(reader, "set", HPF, "45Hz", 45.0)
-        settle(clock, reader)
-    st = reader.state
-    series = collect(st)
-    mid = frozenset({("band", "mid")})
-    assert ("pa2_limiter_threshold_db", mid) not in series
-    assert ("pa2_limiter_threshold_reference_db", mid) not in series
-    assert value(st, "pa2_limiter_threshold_reference_db", band="low") == -21.0
-    assert ('setting not in preset: preset=66 module="Mid Outputs Limiter" '
-            "parameter=Threshold" in caplog.text)
-
-
-def test_a_recall_without_re_sends_keeps_what_it_did_not_send(reader, clock):
-    """If no unchanged value came back, silence proves nothing: the device
-    may send only what differs. Keep the value rather than guess."""
-    start_session(reader)
-    push(reader, "subr", MID_THRESH, "-19.0dB", -19.0)
-    settle(clock, reader)
-    push(reader, "set", PRESET, "66", 66)
-    push(reader, "set", THRESH, "-20.0dB", -20.0)
-    settle(clock, reader)
-    assert value(reader.state, "pa2_limiter_threshold_db", band="mid") == -19.0
-
-
 def test_clearing_the_flag_retakes_the_reference(reader, clock, caplog):
     """Changed going back to Unchanged without new values is a store: the
     stored preset now holds the edited values, and that is worth a warning."""
@@ -717,10 +662,24 @@ def test_limiter_switched_off_is_an_audited_edit(reader, clock):
     assert value(st, "pa2_settings_changes_total", module="Limiter") == 1
 
 
-def test_device_edit_counter(reader):
-    push(reader, "subr", r"\\Storage\Presets\SV\StoreCount", "0", 0)
-    push(reader, "set", r"\\Storage\Presets\SV\StoreCount", "1", 1)
-    assert value(reader.state, "pa2_device_edit_count") == 1
+STORE_COUNT = r"\\Storage\Presets\SV\StoreCount"
+
+
+def test_device_counted_edits_leave_out_recalls(reader, clock, caplog):
+    """StoreCount steps once per edit gesture and once per recall; only the
+    edits count. The session's first value is a baseline, not edits."""
+    start_session(reader)
+    push(reader, "subr", STORE_COUNT, "7", 7)
+    settle(clock, reader)
+    with caplog.at_level(logging.INFO, logger="pa2_exporter"):
+        push(reader, "set", STORE_COUNT, "8", 8)          # an edit
+        recall(reader, clock, 12, [(THRESH, "-21.0dB", -21.0)])
+        reader.state.reloading = True                     # still loading
+        push(reader, "set", STORE_COUNT, "9", 9)          # the recall
+        reader.state.reloading = False
+        push(reader, "set", STORE_COUNT, "10", 10)        # another edit
+    assert value(reader.state, "pa2_device_edits_total") == 2
+    assert "edit counted by the device: preset=12 count=10" in caplog.text
 
 
 def test_preset_command_is_logged(reader, caplog):
@@ -780,24 +739,80 @@ def test_module_wide_subscriptions_are_opt_in(monkeypatch, watch):
     assert f'sub "{THRESH}\\*"' in conn.sent
 
 
-def test_recalling_the_loaded_preset_again_is_not_an_edit(reader, clock, caplog):
-    """Same number, so nothing changes on the preset gauge — but every value
-    is reloaded, and that must not read as one edit per setting."""
+def recall(reader, clock, number, values, changed_before=True):
+    """What the device does: Recall (only if the number differs), Changed
+    cleared, an unsub per subscription, a silent load of about four seconds,
+    CurrentPreset (only if it differs). Then the exporter subscribes again
+    and gets the loaded values as subr."""
+    st = reader.state
+    if number != st.preset_number:
+        push(reader, "set", RECALL, str(number), number)
+    if changed_before:
+        flag(reader, "set", False)
+    reader.handle_line(rf'unsub "{THRESH}\*"')
+    reader.handle_line(rf'unsub "{HPF}\*"')
+    clock[0] += 4
+    if number != st.preset_number:
+        push(reader, "set", PRESET, str(number), number)
+    reader.send_line = lambda line: None
+    reader.resubscribe()
+    for path, display, raw in values:
+        push(reader, "subr", path, display, raw)
+
+
+def test_a_recall_is_not_an_edit(reader, clock, caplog):
+    """A recall pushes no values; they come back as subr once the exporter
+    subscribes again, and are the new preset's reference, not edits."""
     start_session(reader)
     settle(clock, reader)
-    push(reader, "set", THRESH, "-20.5dB", -20.5)
+    with caplog.at_level(logging.INFO, logger="pa2_exporter"):
+        recall(reader, clock, 66, [(THRESH, "-20.0dB", -20.0),
+                                   (HPF, "45Hz", 45.0)], changed_before=False)
+        settle(clock, reader)
+    st = reader.state
+    assert value(st, "pa2_settings_changes_total", module="Limiter") == 0
+    assert value(st, "pa2_settings_changes_total", module="Crossover") == 0
+    assert "setting changed" not in caplog.text
+    assert "preset recall: loading, was preset=12" in caplog.text
+    assert "preset recall: preset=66 previous=12" in caplog.text
+    assert value(st, "pa2_limiter_threshold_reference_db", band="low") == -20.0
+
+
+def test_recalling_the_loaded_preset_again_restores_it(reader, clock, caplog):
+    """Same number: no Recall and no CurrentPreset push, only Changed and the
+    unsubs. The edit stays in the trail, the reference survives the
+    recall, and the reloaded values match it."""
+    start_session(reader)
+    settle(clock, reader)
+    push(reader, "set", THRESH, "-16.0dB", -16.0)
     flag(reader, "set", True)
     settle(clock, reader)
     with caplog.at_level(logging.INFO, logger="pa2_exporter"):
-        push(reader, "set", PRESET, "12", 12)
-        push(reader, "set", THRESH, "-21.0dB", -21.0)
-        push(reader, "set", HPF, "40Hz", 40.000002)
-        flag(reader, "set", False)
+        recall(reader, clock, 12, [(THRESH, "-21.0dB", -21.0),
+                                   (HPF, "40Hz", 40.000002)])
+        st = reader.state
+        assert value(st, "pa2_reference_known") == 1   # not set aside
+        settle(clock, reader)
+    assert value(st, "pa2_settings_changes_total", module="Limiter") == 1
+    assert value(st, "pa2_setting_deviates", module="Low Outputs Limiter",
+                 parameter="Threshold") == 0
+    assert "stored preset differs" not in caplog.text
+    assert "reference captured: preset=12" in caplog.text
+
+
+def test_an_edit_just_before_a_recall_stays_in_the_trail(reader, clock,
+                                                         caplog):
+    start_session(reader)
+    settle(clock, reader)
+    with caplog.at_level(logging.INFO, logger="pa2_exporter"):
+        push(reader, "set", THRESH, "-16.0dB", -16.0)
+        flag(reader, "set", True)
+        clock[0] += 0.5
+        recall(reader, clock, 12, [(THRESH, "-21.0dB", -21.0)])
         settle(clock, reader)
     assert value(reader.state, "pa2_settings_changes_total",
-                 module="Limiter") == 1              # only the real edit
-    assert "setting changed" not in caplog.text
-    assert "preset recalled: preset=12 settings_loaded=2" in caplog.text
+                 module="Limiter") == 1
+    assert "old=-21.0dB new=-16.0dB reference=-21.0dB" in caplog.text
 
 
 def test_a_value_re_sent_unchanged_is_not_an_edit(reader, clock):

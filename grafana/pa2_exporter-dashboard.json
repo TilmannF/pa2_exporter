@@ -5238,7 +5238,7 @@
                     "kind": "DataQuery",
                     "spec": {
                       "editorMode": "code",
-                      "expr": "pa2_device_edit_count{instance=\"$device\",job=\"$job\"}",
+                      "expr": "increase(pa2_device_edits_total{instance=\"$device\",job=\"$job\"}[$__range])",
                       "instant": true,
                       "legendFormat": "edits",
                       "range": false
@@ -5253,10 +5253,10 @@
             "transformations": []
           }
         },
-        "description": "The device's own edit counter. Unlike the preset-modified flag it keeps counting after the first edit.",
+        "description": "Edits the device counted in the selected time range, in every module, recalls left out. Unlike the preset-modified flag it keeps counting after the first edit.",
         "id": 47,
         "links": [],
-        "title": "Edits since power-on",
+        "title": "Edits in range",
         "vizConfig": {
           "group": "stat",
           "kind": "VizConfig",

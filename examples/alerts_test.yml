@@ -306,7 +306,7 @@ tests:
     interval: 1m
     input_series:
       # pa2_preset_modified would read 1 throughout and say nothing new.
-      - series: 'pa2_device_edit_count{job="pa2", instance="pa2:10049"}'
+      - series: 'pa2_device_edits_total{job="pa2", instance="pa2:10049"}'
         values: "3x10 4x20"
     alert_rule_test:
       - eval_time: 9m
@@ -323,10 +323,10 @@ tests:
               summary: "PA2 settings edited"
               description: "Somebody edited settings on the PA2 in the last few minutes. The exporter log names audited settings with their old and new values."
 
-  - name: the edit counter restarting at power-on is not an edit
+  - name: the edit counter restarting with the exporter is not an edit
     interval: 1m
     input_series:
-      - series: 'pa2_device_edit_count{job="pa2", instance="pa2:10049"}'
+      - series: 'pa2_device_edits_total{job="pa2", instance="pa2:10049"}'
         values: "18x10 _x30 0x20"
     alert_rule_test:
       - eval_time: 55m

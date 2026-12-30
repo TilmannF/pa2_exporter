@@ -9,9 +9,12 @@ recalls and operator tweaks — so dashboards and alert rules can be built and
 seen working before anyone touches a live rack.
 
 Settings behave like the device's: each preset has stored values, an edit
-latches `Changed` and bumps `StoreCount`, a recall pushes every audited value
-at once and clears `Changed`. Module-wide subscriptions (`sub "...\\SV\\*"`)
-get an empty `subr` and display-only pushes, as on firmware 1.2.0.1.
+latches `Changed` and bumps `StoreCount`. A recall, as on firmware 1.2.0.1:
+`Recall` (if the number differs from the last one), `Changed` cleared, an
+`unsub` for every \\Preset subscription, a silent load, then `CurrentPreset`
+(if it differs) and `StoreCount` + 1. No values are pushed; a client has to
+subscribe again to see the loaded preset. Module-wide subscriptions
+(`sub "...\\SV\\*"`) get an empty `subr` and display-only pushes.
 
     python3 tools/mock_pa2.py &
     PA2_HOST=127.0.0.1 PA2_PORT=19998 pa2-exporter
@@ -87,6 +90,7 @@ STATE = {
     "settings": dict(STORED[66]),
     "changed": 0,
     "edit_count": 0,
+    "last_recall": 1,          # the `Recall` value: last recalled number
 }
 
 
@@ -111,6 +115,8 @@ class Handler(socketserver.BaseRequestHandler):
         self.buf = b""
         self.authed = False
         self.wildcards = set()          # modules with a module-wide `sub`
+        self.preset_subs = []           # \\Preset subscriptions, as sent
+        self.after_load = None          # (time, lines) once a recall loads
         self.last_tweak = time.time()
         while True:
             if not self.pump_commands(sock):
@@ -150,6 +156,8 @@ class Handler(socketserver.BaseRequestHandler):
             self.handle_get(sock, cmd.split('"')[1])
         elif cmd.startswith("sub "):
             path = cmd.split('"')[1]
+            if path.startswith("\\\\Preset"):
+                self.preset_subs.append(path)
             if path.endswith("\\SV\\*"):
                 # Module-wide: no initial values, display-only pushes later.
                 self.wildcards.add(path.split("\\")[3])
@@ -179,7 +187,8 @@ class Handler(socketserver.BaseRequestHandler):
             r"\\Storage\Presets\SV\StoreCount": (str(STATE["edit_count"]),
                                                      str(STATE["edit_count"])),
             r"\\Storage\Presets\SV\Store": ("1", "1"),
-            r"\\Storage\Presets\SV\Recall": ("1", "1"),
+            r"\\Storage\Presets\SV\Recall": (str(STATE["last_recall"]),
+                                             str(STATE["last_recall"])),
             r"\\Storage\Presets\SV\ReloadPreset": ("1", "1"),
             r"\\Preset\Afs\SV\AFS": ("On", "1"),
             r"\\Preset\Afs\SV\NumFilters": (str(STATE["afs_filters"]),
@@ -210,6 +219,17 @@ class Handler(socketserver.BaseRequestHandler):
         """Emit one round of meter updates, plus the odd operator action."""
         t = time.time() - START
         out = []
+        if self.after_load and time.time() >= self.after_load[0]:
+            out.extend(self.after_load[1])
+            self.after_load = None
+        if not self.preset_subs:
+            # Unsubscribed by a recall: nothing from \\Preset until the
+            # client subscribes again.
+            try:
+                sock.sendall("".join(out).encode())
+            except OSError:
+                return False
+            return True
 
         for ch in CHANNELS:
             level = program_level(t, 0 if ch == "Left" else 1.7)
@@ -334,17 +354,30 @@ class Handler(socketserver.BaseRequestHandler):
                 *self.mark_edited()]
 
     def recall(self, preset):
-        """A recall: every audited value at once, then a clean flag."""
-        STATE["preset"] = preset
-        STATE["settings"] = dict(STORED[preset])
-        out = [line("set", r"\\Storage\Presets\SV\CurrentPreset",
-                    str(preset), str(preset))]
-        out.extend(line("set", path, display(path, raw), f"{raw:g}")
-                   for path, raw in STATE["settings"].items())
+        """A recall, in the device's order. No values: they come as `subr`
+        once the client subscribes again."""
+        out = []
+        if preset != STATE["last_recall"]:
+            STATE["last_recall"] = preset
+            out.append(line("set", r"\\Storage\Presets\SV\Recall",
+                            str(preset), str(preset)))
         if STATE["changed"]:
             STATE["changed"] = 0
             out.append(line("set", r"\\Storage\Presets\SV\Changed",
                             "Unchanged", "0"))
+        out.extend(f'unsub "{p}"\r\n' for p in self.preset_subs)
+        self.preset_subs = []
+        self.wildcards = set()
+        after = []
+        if preset != STATE["preset"]:
+            after.append(line("set", r"\\Storage\Presets\SV\CurrentPreset",
+                              str(preset), str(preset)))
+        STATE["preset"] = preset
+        STATE["settings"] = dict(STORED[preset])
+        STATE["edit_count"] += 1
+        after.append(line("set", r"\\Storage\Presets\SV\StoreCount",
+                          str(STATE["edit_count"]), str(STATE["edit_count"])))
+        self.after_load = (time.time() + 4.0, after)
         return out
 
 

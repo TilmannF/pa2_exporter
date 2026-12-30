@@ -114,7 +114,7 @@ upgrade.
 | `pa2_preset_number`, `pa2_preset_info{number,name}` | gauge | currently loaded preset |
 | `pa2_preset_modified` | gauge | unsaved edits; latches on the first one |
 | `pa2_settings_changes_total{module}` | counter | audit trail of tweaks |
-| `pa2_device_edit_count` | gauge | the device's own edit counter since power-on; keeps counting after `pa2_preset_modified` has latched |
+| `pa2_device_edits_total` | counter | edits the device counted, in every module, recalls left out; keeps counting after `pa2_preset_modified` has latched |
 | `pa2_limiter_threshold_db{band}`, `pa2_limiter_overeasy{band}`, `pa2_limiter_max_input_level_db{band}` | gauge | limiter settings (`band`: high/mid/low) |
 | `pa2_crossover_hp_frequency_hz{band}`, `pa2_crossover_lp_frequency_hz{band}`, `pa2_crossover_hp_type{band}`, `pa2_crossover_lp_type{band}`, `pa2_crossover_gain_db{band}`, `pa2_crossover_polarity_inverted{band}` | gauge | crossover settings (`band`: 1, 2, 3 as numbered by the device); LP `Out` reads 20100, filter type 7 = BW 48 |
 | `…_reference…` for each of the above and `pa2_limiter_enabled` | gauge | the value stored in the loaded preset, e.g. `pa2_limiter_threshold_reference_db` |
@@ -169,8 +169,11 @@ every edit to them is logged:
 
 ```
 INFO setting changed: preset=12 module="Low Outputs Limiter" parameter=Threshold old=-21.0dB new=-20.5dB reference=-21.0dB
+INFO edit counted by the device: preset=12 count=3
+INFO preset command: Recall=66
+INFO preset recall: loading, was preset=12
 INFO preset recall: preset=66 previous=12
-INFO preset recalled: preset=66 settings_loaded=30
+INFO subscribed again after the preset load
 INFO reference captured: preset=66 settings=30
 WARNING stored preset differs from its last reference: preset=12 module="Low Outputs Limiter" parameter=Threshold old=-21.0dB new=-20.5dB
 ```
@@ -191,26 +194,29 @@ WARNING stored preset differs from its last reference: preset=12 module="Low Out
   value changed. Until the new reference is taken the stored values count as
   unknown, and they stay unknown if somebody edits again within the settle
   time — the old reference could otherwise hide a real difference.
-- **Recalls are not edits.** A recall pushes every value at once. Edits are
-  resolved only once the device has been quiet for `PA2_SETTLE_SECONDS`, and a
-  burst that comes with a recall is logged as one recall, not as thirty edits.
-  An edit made within that window after a recall is counted as part of it.
-- **Settings the new preset lacks are dropped.** A preset without a Mid band
-  has no Mid limiter, so a recall sends nothing for it. If the same burst
-  re-sent at least one unchanged value, the device evidently re-sends
-  everything, and a value it left out is dropped from the live and stored
-  metrics rather than kept from the previous preset. Without such a re-send,
-  silence proves nothing and every value is kept.
+- **One gesture, one line.** Moving a slider pushes every intermediate value;
+  the exporter logs the gesture once the setting has been quiet for
+  `PA2_SETTLE_SECONDS`, with `steps=` saying how many values it went through.
+- **Recalls are not edits.** On a recall the device drops every `\\Preset`
+  subscription (one `unsub` each), loads for about four seconds and pushes no
+  values. The exporter takes the `unsub` burst as the recall, subscribes again
+  after `RELOAD_WAIT` (6 s) and reads the loaded preset from the replies; they
+  become its reference. Settings the new preset lacks (a Mid band, say) are
+  refused by the device and dropped. Recalls occasionally leave the device's
+  network control dead (ping answers, TCP is refused, the preset is not
+  loaded) until a power-cycle; seen on firmware 1.2.0.1, also with recalls
+  from the app.
 - **Edits after the first one are visible.** `pa2_preset_modified` latches on
-  the first edit and stays put. `pa2_device_edit_count` is the device's own
-  counter and keeps moving, so the second and third edit of a night show up
-  too — in any module, audited or not.
+  the first edit and stays put. The device's own `StoreCount` keeps moving, one
+  step per edit gesture and one per recall; with the recalls taken out it is
+  `pa2_device_edits_total`, so the second and third edit of a night show up
+  too, in any module, audited or not.
 - **Other modules are opt-in.** `PA2_WATCH_ALL_MODULES` subscribes to the EQs,
   delays, mixer, compressor, subharmonic synth and signal generator as whole
   modules, so edits there are counted and logged by name too. The device sends
   no starting values for these (the first edit logs `old=?`) and no gauges are
-  exported. Off by default because it adds subscriptions whose load on the
-  device during a recall has not been measured yet.
+  exported. Off by default because it adds subscriptions the device has to
+  drop and the exporter to renew on every recall.
 - **Who changed something is out of scope.** The protocol does not say which
   client made a change. If that matters, the answer lies in the network: which
   device talked to the PA2 when.

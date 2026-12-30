@@ -174,15 +174,14 @@ groups:
             values.
 
       - alert: PA2SettingsEdited
-        # The device counts every edit since power-on. Unlike
-        # pa2_preset_modified, which latches on the first edit and stays put,
-        # this keeps moving, so the second and third edit of a night are not
-        # invisible. It covers every module, not just the audited settings.
+        # The device counts every edit gesture (and every recall, which the
+        # exporter takes out). Unlike pa2_preset_modified, which latches on
+        # the first edit and stays put, this keeps moving, so the second and
+        # third edit of a night are not invisible. It covers every module,
+        # not just the audited settings.
         #
-        # increase() rather than delta(): the counter restarts at 0 when the
-        # device powers up, and increase() reads that as a reset, not as a
-        # negative edit.
-        expr: increase(pa2_device_edit_count[2m]) > 0
+        # increase() copes with the counter restarting with the exporter.
+        expr: increase(pa2_device_edits_total[2m]) > 0
         keep_firing_for: 10m
         labels:
           severity: info

@@ -95,6 +95,10 @@ STATE[r"\\Preset\Afs\SV\NumFilters"] = ("afs_filters", (), None)
 STATE[r"\\Storage\Presets\SV\Changed"] = ("preset_modified", (), "Presets")
 
 DEFAULT_SETTLE = 2.0
+# A recall makes the device drop every \\Preset subscription (it sends an
+# `unsub` for each) and spend about four seconds loading. \\Storage ones
+# survive. Subscribe again once the load is over.
+RELOAD_WAIT = 6.0
 
 CHANGED_PATH = r"\\Storage\Presets\SV\Changed"
 
@@ -125,8 +129,9 @@ for _n in (1, 2, 3):
 
 CLIPS = {rf"\\Preset\InputMeters\SV\{_ch}InputClip": _ch.lower() for _ch in CHANNELS}
 PRESET_PATH = r"\\Storage\Presets\SV\CurrentPreset"
-# The device's own edit counter: 0 after power-on, +1 per edit, and — unlike
-# `Changed` — it keeps counting after the first edit.
+# The device's own change counter: 0 after power-on, +1 per edit gesture and
+# +1 per recall. Unlike `Changed` it keeps counting after the first edit; with
+# the recalls taken out it counts edits in every module, audited or not.
 EDIT_COUNT_PATH = r"\\Storage\Presets\SV\StoreCount"
 # Preset commands, logged when somebody issues one.
 PRESET_COMMANDS = {r"\\Storage\Presets\SV\Store": "Store",
@@ -221,13 +226,15 @@ class State:
         # References a store may have made obsolete, kept only to name what
         # changed once the new one is captured. Never compared against.
         self.superseded = {}
+        self.superseded_at = None           # when `Changed` last cleared
         self.capture_armed = None           # time a reference capture was armed
-        # Edits waiting for the burst to settle: path -> dict. A recall pushes
-        # every value at once; only once things are quiet can we tell a recall
-        # from somebody turning a knob, whichever order the lines arrived in.
+        self.reloading = False              # subscriptions dropped by a recall
+        self.recall_counted = False         # its StoreCount step seen
+        self.device_edits = 0               # StoreCount steps, recalls taken out
+        # Edits waiting for a slider to come to rest: path -> dict, so that
+        # one gesture is one log line rather than twenty.
         self.pending = {}
         self.last_setting_push = None
-        self.last_recall = None
 
     def note_setting_push(self, now):
         self.last_setting_push = now
@@ -257,59 +264,31 @@ class State:
     def flush_pending(self):
         if not self.pending:
             return
-        first = min(p["first"] for p in self.pending.values())
-        recalled = (self.last_recall is not None
-                    and self.last_recall >= first - self.settle)
-        if recalled:
-            log.info("preset recalled: preset=%s settings_loaded=%d",
-                     self.preset_number, len(self.pending))
-            self.drop_settings_not_reloaded()
-        else:
-            for path, p in sorted(self.pending.items()):
-                if p["steps"] == 1 and self.unchanged(p):
-                    # Re-sent, not changed: nothing was edited.
-                    log.debug("setting re-sent unchanged: %s", path)
-                    continue
-                self.settings_changes[p["counter"]] += 1
-                # The stored value as last known when the edit was made, even
-                # if a store has since set that reference aside.
-                known = (self.references.get(self.preset_number)
-                         or self.superseded.get(self.preset_number) or {})
-                ref = known.get(path)
-                old, new = p["old"], p["new"]
-                if old == new and p["new_raw"] is not None:
-                    # The display rounds (2000 Hz and 2001 Hz both read
-                    # 2.00kHz); show what actually moved.
-                    old = f"{old}({p['old_raw']:g})"
-                    new = f"{new}({p['new_raw']:g})"
-                log.info(
-                    "setting changed: preset=%s module=%s parameter=%s "
-                    "old=%s new=%s%s%s",
-                    self.preset_number, quote(p["module"]), p["parameter"],
-                    old, new,
-                    f" reference={ref[1]}" if ref else "",
-                    f" steps={p['steps']}" if p["steps"] > 1 else "")
+        for path, p in sorted(self.pending.items()):
+            if p["steps"] == 1 and self.unchanged(p):
+                # Re-sent, not changed: nothing was edited.
+                log.debug("setting re-sent unchanged: %s", path)
+                continue
+            self.settings_changes[p["counter"]] += 1
+            # The stored value as last known when the edit was made, even
+            # if a store has since set that reference aside.
+            known = (self.references.get(self.preset_number)
+                     or self.superseded.get(self.preset_number) or {})
+            ref = known.get(path)
+            old, new = p["old"], p["new"]
+            if old == new and p["new_raw"] is not None:
+                # The display rounds (2000 Hz and 2001 Hz both read
+                # 2.00kHz); show what actually moved.
+                old = f"{old}({p['old_raw']:g})"
+                new = f"{new}({p['new_raw']:g})"
+            log.info(
+                "setting changed: preset=%s module=%s parameter=%s "
+                "old=%s new=%s%s%s",
+                self.preset_number, quote(p["module"]), p["parameter"],
+                old, new,
+                f" reference={ref[1]}" if ref else "",
+                f" steps={p['steps']}" if p["steps"] > 1 else "")
         self.pending.clear()
-
-    def drop_settings_not_reloaded(self):
-        """Forget values the recalled preset does not have.
-
-        Presets differ in layout: one without a Mid band has no Mid limiter,
-        and the device sends nothing for it, so the previous preset's value
-        would linger as live value and reference. Absence is only telling if
-        the device re-sends values a recall leaves alone; a re-sent unchanged
-        value in this burst shows it does. Without one, keep everything.
-        """
-        if not any(self.unchanged(p) for p in self.pending.values()):
-            return
-        gone = sorted(p for p in (*self.settings, *self.watched)
-                      if p not in self.pending)
-        for path in gone:
-            self.settings.pop(path, None)
-            self.watched.pop(path, None)
-            parts = path.split("\\")
-            log.info("setting not in preset: preset=%s module=%s parameter=%s",
-                     self.preset_number, quote(parts[3]), parts[-1])
 
     def capture_reference(self):
         """Remember the audited settings as the stored state of this preset.
@@ -320,7 +299,7 @@ class State:
         armed, self.capture_armed = self.capture_armed, None
         # Not while disconnected: what we hold may be a recall cut off half
         # way, with values still left over from the previous preset.
-        if (not self.connected or self.changed is not False
+        if (not self.connected or self.reloading or self.changed is not False
                 or self.preset_number is None):
             log.debug("reference capture armed at %s abandoned", armed)
             return
@@ -385,6 +364,7 @@ class State:
         """
         self.tick(time.time(), force=True)
         self.capture_armed = None
+        self.reloading = False
         self.windows.clear()
         self.fluid_last.clear()
         self.gauges.clear()
@@ -439,23 +419,54 @@ class PA2Reader(threading.Thread):
                 raise ConnectionError(f"login failed: {reply!r}")
             for path in INFO_GETS:
                 self.send_line(f'get "{path}"')
-            for path in SUB_PATHS:
-                self.send_line(f'sub "{path}\\*"')
-            if self.watch_all_modules:
-                for module in WATCH_MODULES:
-                    self.send_line(f'sub "\\\\Preset\\{module}\\SV\\*"')
+            self.subscribe(SUB_PATHS)
             with self.state.lock:
                 self.state.forget_device_state()
                 self.state.connected = True
             log.info("connected to %s:%s", self.host, self.port)
+            resubscribe_at = None
             while True:
+                now = time.monotonic()
+                if resubscribe_at is not None and now >= resubscribe_at:
+                    resubscribe_at = None
+                    self.resubscribe()
+                    continue
                 # Meters push constantly; a long silence means a dead session.
-                line = self.read_line(60.0)
+                timeout = (60.0 if resubscribe_at is None
+                           else max(0.05, resubscribe_at - now))
+                line = self.read_line(timeout)
                 if line is None:
+                    if resubscribe_at is not None:
+                        continue
                     raise ConnectionError("no data for 60s")
                 self.handle_line(line)
+                if resubscribe_at is None and self.state.reloading:
+                    resubscribe_at = time.monotonic() + RELOAD_WAIT
+                    log.debug("subscriptions dropped, subscribing again "
+                              "in %ss", RELOAD_WAIT)
         finally:
             sock.close()
+
+    def subscribe(self, paths):
+        for path in paths:
+            self.send_line(f'sub "{path}\\*"')
+        if self.watch_all_modules:
+            for module in WATCH_MODULES:
+                self.send_line(f'sub "\\\\Preset\\{module}\\SV\\*"')
+
+    def resubscribe(self):
+        """After a recall: the \\Preset subscriptions again, all of them.
+
+        Including the ones that failed before: a band the old preset lacked
+        may exist now. The `subr` replies are the loaded preset, not edits,
+        and once they have settled they are its reference.
+        """
+        self.subscribe([p for p in SUB_PATHS if p.startswith("\\\\Preset")])
+        with self.state.lock:
+            self.state.reloading = False
+            if self.state.changed is False:
+                self.state.arm_capture(time.time())
+        log.info("subscribed again after the preset load")
 
     def send_line(self, line):
         log.debug("> %s", redact(line))
@@ -486,9 +497,50 @@ class PA2Reader(threading.Thread):
             self.handle_get(fields[0], fields[1])
         elif cmd in ("subr", "set") and len(fields) >= 3:
             self.handle_push(cmd, fields)
+        elif cmd == "unsub":
+            self.handle_unsub(time.time())
+        elif cmd == "error" and fields:
+            self.handle_error(fields[0])
         elif cmd == "set" and len(fields) == 2:
             # Display-only form: a push for a module-wide subscription.
             self.handle_watched(fields[0], fields[1])
+
+    def handle_unsub(self, now):
+        """A recall: the device dropped our \\Preset subscriptions to load.
+
+        One `unsub` per subscription, all within milliseconds; only a recall
+        does this, which makes it the one reliable sign of one (`Recall` is
+        pushed only if the number differs from the last recall). What we hold
+        is the old preset until the session loop subscribes again.
+        """
+        st = self.state
+        with st.lock:
+            if st.reloading:
+                return
+            st.reloading = True
+            st.recall_counted = False
+            st.capture_armed = None
+            # Pending edits were made before the recall: real ones, resolve.
+            st.flush_pending()
+            if (st.superseded_at is not None
+                    and now - st.superseded_at <= st.settle
+                    and st.preset_number in st.superseded):
+                # `Changed` cleared just before: that was this recall, not a
+                # store. The stored preset is as it was.
+                st.references[st.preset_number] = st.superseded.pop(
+                    st.preset_number)
+            log.info("preset recall: loading, was preset=%s", st.preset_number)
+
+    def handle_error(self, path):
+        """The device refused a subscription: no such object in this preset.
+
+        After a recall to a preset without, say, a Mid band, its values from
+        the previous preset must not linger as live values or a reference.
+        """
+        path = path.removesuffix("\\*")
+        with self.state.lock:
+            if self.state.settings.pop(path, None) is not None:
+                log.info("setting not in this preset: %s", path)
 
     def handle_watched(self, path, display):
         parts = path.split("\\")
@@ -545,10 +597,8 @@ class PA2Reader(threading.Thread):
                 number = int(val)
                 st.note_setting_push(now)
                 if cmd == "set":
-                    # Any push here is a recall, including of the preset that
-                    # is already loaded — which reloads every value just the
-                    # same, and must not read as thirty edits.
-                    st.last_recall = now
+                    # Pushed once the load is over, and only if the number
+                    # changed; the recall itself announced itself earlier.
                     log.info("preset recall: preset=%s previous=%s",
                              number, st.preset_number)
                 if number != st.preset_number:
@@ -562,13 +612,20 @@ class PA2Reader(threading.Thread):
                 # `Changed`, so the preset change itself has to arm a capture.
                 st.arm_capture(now)
             elif path == EDIT_COUNT_PATH:
-                st.edit_count = val
+                previous, st.edit_count = st.edit_count, val
+                if cmd == "set" and previous is not None and val > previous:
+                    steps = int(round(val - previous))
+                    if st.reloading and not st.recall_counted:
+                        steps -= 1          # the recall's own step
+                        st.recall_counted = True
+                    if steps > 0:
+                        st.device_edits += steps
+                        log.info("edit counted by the device: preset=%s "
+                                 "count=%d", st.preset_number, int(val))
             elif path in PRESET_COMMANDS:
                 if cmd == "set":
                     name = PRESET_COMMANDS[path]
                     st.note_setting_push(now)
-                    if name != "Store":
-                        st.last_recall = now
                     log.info("preset command: %s=%s", name, fields[1])
             elif path in STATE:
                 if path == CHANGED_PATH:
@@ -617,16 +674,17 @@ class PA2Reader(threading.Thread):
         if changed:
             st.capture_armed = None          # an edit beat the capture
         elif cmd == "subr" or previous is not False:
-            # Deliberately not marked as a recall: a store clears the flag
-            # too, and the edit it saved must stay in the audit trail. A
-            # recall announces itself through CurrentPreset instead.
             if cmd == "set" and st.preset_number in st.references:
-                # A store may have rewritten the preset, so the reference is
-                # no longer trustworthy. Until the new capture succeeds the
-                # stored values are unknown; should an edit beat it, they stay
-                # unknown rather than quietly reading as the pre-store ones.
+                # A store or a recall. A store may have rewritten the preset,
+                # so the reference is no longer trustworthy: until the new
+                # capture succeeds the stored values are unknown, and should
+                # an edit beat it they stay unknown rather than quietly
+                # reading as the pre-store ones. A recall leaves the stored
+                # preset alone; its `unsub` burst follows within a second and
+                # puts the reference back.
                 st.superseded[st.preset_number] = st.references.pop(
                     st.preset_number)
+                st.superseded_at = now
             st.arm_capture(now)
 
 
@@ -712,7 +770,7 @@ class PA2Collector:
             connected = st.connected
             settings = dict(st.settings)
             reference = st.references.get(st.preset_number)
-            edit_count = st.edit_count
+            device_edits = st.device_edits
             reconnects = st.reconnects
             last_push = st.last_push
             # Quiet meters (e.g. gain reduction parked at 0) stop pushing;
@@ -764,7 +822,7 @@ class PA2Collector:
             # leave gaps in graphs. Counters keep their totals (they are
             # cumulative) and are yielded further down regardless.
             yield from self.counters(clip_total, settings_changes,
-                                     preset_changes)
+                                     preset_changes, device_edits)
             return
 
         if preset_number is not None:
@@ -797,13 +855,8 @@ class PA2Collector:
         yield from states.values()
 
         yield from self.settings_families(settings, reference)
-        if edit_count is not None:
-            yield GaugeMetricFamily(
-                "pa2_device_edit_count",
-                "Edits since the device was powered on (device counter)",
-                value=edit_count)
-
-        yield from self.counters(clip_total, settings_changes, preset_changes)
+        yield from self.counters(clip_total, settings_changes, preset_changes,
+                                 device_edits)
 
     @staticmethod
     def settings_families(settings, reference):
@@ -840,7 +893,7 @@ class PA2Collector:
             value=1.0 if reference else 0.0)
 
     @staticmethod
-    def counters(clip_total, settings_changes, preset_changes):
+    def counters(clip_total, settings_changes, preset_changes, device_edits):
         c = CounterMetricFamily("pa2_preset_changes", "Preset recalls", labels=[])
         c.add_metric([], preset_changes)
         yield c
@@ -855,6 +908,11 @@ class PA2Collector:
         for module, n in sorted(settings_changes.items()):
             c.add_metric([module], n)
         yield c
+        yield CounterMetricFamily(
+            "pa2_device_edits",
+            "Edits the device counted (StoreCount steps, recalls taken out); "
+            "every module, audited or not",
+            value=device_edits)
 
 
 class MetricsServer(socketserver.ThreadingMixIn, WSGIServer):
