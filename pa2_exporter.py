@@ -535,12 +535,21 @@ class PA2Reader(threading.Thread):
         """The device refused a subscription: no such object in this preset.
 
         After a recall to a preset without, say, a Mid band, its values from
-        the previous preset must not linger as live values or a reference.
+        the previous preset must not linger: not as settings or a reference,
+        and not as meters or states either, whose last value would otherwise
+        be exported for ever (and could keep a limiter alert firing).
         """
         path = path.removesuffix("\\*")
-        with self.state.lock:
-            if self.state.settings.pop(path, None) is not None:
+        st = self.state
+        with st.lock:
+            if st.settings.pop(path, None) is not None:
                 log.info("setting not in this preset: %s", path)
+            if path in FLUID:
+                st.windows.pop(FLUID[path], None)
+                st.fluid_last.pop(FLUID[path], None)
+            if path in STATE:
+                kind, labels, _ = STATE[path]
+                st.gauges.pop((kind, labels), None)
 
     def handle_watched(self, path, display):
         parts = path.split("\\")

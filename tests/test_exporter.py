@@ -665,6 +665,23 @@ def test_limiter_switched_off_is_an_audited_edit(reader, clock):
 STORE_COUNT = r"\\Storage\Presets\SV\StoreCount"
 
 
+def test_a_refused_subscription_drops_cached_meters_and_states(reader):
+    """After a recall to a preset without a Mid band the device refuses the
+    Mid subscriptions; the old preset's Mid limiter must not linger."""
+    mid_meter = THRESHOLD.format("Mid")
+    mid_on = r"\\Preset\Mid Outputs Limiter\SV\Limiter"
+    reader.handle_line(rf'subr "{mid_meter}\*" "Over" "2" "100%" "2"')
+    push(reader, "subr", mid_on, "On", 1)
+    def mid_series():
+        return {name for name, labels in collect(reader.state)
+                if ("band", "mid") in labels}
+
+    assert {"pa2_limiter_state", "pa2_limiter_enabled"} <= mid_series()
+    reader.handle_line(rf'error "{mid_meter}\*"')
+    reader.handle_line(rf'error "{mid_on}\*"')
+    assert mid_series() == set()
+
+
 def test_device_counted_edits_leave_out_recalls(reader, clock, caplog):
     """StoreCount steps once per edit gesture and once per recall; only the
     edits count. The session's first value is a baseline, not edits."""
