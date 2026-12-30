@@ -54,7 +54,7 @@ from prometheus_client.core import (
 # version that is not this file. The bug report template asks contributors for
 # `pa2-exporter --version`, and the people running from a checkout are exactly
 # the ones filing hardware reports, so it has to be the truth.
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 DEFAULT_PORT = 19272
 DEFAULT_PASSWORD = "administrator"
