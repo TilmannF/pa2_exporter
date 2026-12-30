@@ -700,6 +700,39 @@ def test_a_watched_value_is_forgotten_on_a_recall(reader, clock, caplog):
     assert "parameter=Band_2_Gain old=? new=-3.0dB" in caplog.text
 
 
+STORE = r"\\Storage\Presets\SV\Store"
+
+
+def test_a_recall_right_after_a_store_keeps_the_reference_unknown(
+        reader, clock):
+    """The store may have rewritten the preset; its Changed clear must not
+    pass for the recall's own and bring the pre-store reference back."""
+    start_session(reader)
+    settle(clock, reader)
+    push(reader, "set", THRESH, "-20.5dB", -20.5)
+    flag(reader, "set", True)
+    settle(clock, reader)
+    push(reader, "set", STORE, "12", 12)
+    flag(reader, "set", False)                       # the store's clear
+    clock[0] += 0.5
+    reader.handle_line(rf'unsub "{THRESH}\*"')     # a recall right after
+    assert value(reader.state, "pa2_reference_known") == 0
+
+
+def test_a_late_recall_after_a_clear_does_not_restore(reader, clock):
+    """Without a Store push, only the device's timing tells a recall's clear
+    from a store's: the unsub burst follows within a second."""
+    start_session(reader)
+    settle(clock, reader)
+    push(reader, "set", THRESH, "-20.5dB", -20.5)
+    flag(reader, "set", True)
+    settle(clock, reader)
+    flag(reader, "set", False)                       # a store, unannounced
+    clock[0] += 1.5
+    reader.handle_line(rf'unsub "{THRESH}\*"')
+    assert value(reader.state, "pa2_reference_known") == 0
+
+
 def test_device_counted_edits_leave_out_recalls(reader, clock, caplog):
     """StoreCount steps once per edit gesture and once per recall; only the
     edits count. The session's first value is a baseline, not edits."""

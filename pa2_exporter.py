@@ -99,6 +99,10 @@ DEFAULT_SETTLE = 2.0
 # `unsub` for each) and spend about four seconds loading. \\Storage ones
 # survive. Subscribe again once the load is over.
 RELOAD_WAIT = 6.0
+# On the device the `unsub` burst follows the `Changed` clear of a recall
+# after 0.3 s. Within this window a clear is taken for the recall's own; a
+# store and a recall by hand cannot both happen that fast.
+RECALL_CLEAR_WINDOW = 1.0
 
 CHANGED_PATH = r"\\Storage\Presets\SV\Changed"
 
@@ -227,6 +231,7 @@ class State:
         # changed once the new one is captured. Never compared against.
         self.superseded = {}
         self.superseded_at = None           # when `Changed` last cleared
+        self.last_store = None              # when a Store command was pushed
         self.capture_armed = None           # time a reference capture was armed
         self.reloading = False              # subscriptions dropped by a recall
         self.recall_counted = False         # its StoreCount step seen
@@ -525,8 +530,11 @@ class PA2Reader(threading.Thread):
             # Watched values describe the old preset, and the module-wide
             # subscriptions bring no new ones: unknown until the next push.
             st.watched.clear()
-            if (st.superseded_at is not None
-                    and now - st.superseded_at <= st.settle
+            stored = (st.last_store is not None and st.superseded_at
+                      is not None and st.superseded_at - st.last_store
+                      <= st.settle)
+            if (st.superseded_at is not None and not stored
+                    and now - st.superseded_at <= RECALL_CLEAR_WINDOW
                     and st.preset_number in st.superseded):
                 # `Changed` cleared just before: that was this recall, not a
                 # store. The stored preset is as it was.
@@ -637,6 +645,8 @@ class PA2Reader(threading.Thread):
             elif path in PRESET_COMMANDS:
                 if cmd == "set":
                     name = PRESET_COMMANDS[path]
+                    if name == "Store":
+                        st.last_store = now
                     st.note_setting_push(now)
                     log.info("preset command: %s=%s", name, fields[1])
             elif path in STATE:
