@@ -10,6 +10,23 @@ you need to update.
 
 ## [Unreleased]
 
+### Changed
+
+- Dashboard: the settings audit is a row of its own at the bottom. It shows
+  how many audited settings are off the stored preset, whether the stored
+  values are known, edits and recalls in the range, the time of the last edit,
+  a timeline per setting of when it differed from the stored preset, and edits
+  per module. A new, collapsed **Preset settings** row has every audited
+  setting live next to its stored value in a table, the limiter maximum input
+  level and crossover low-pass against their stored values, and the switches
+  and filter types as a timeline. Edits counted by the device are marked as
+  annotations.
+
+### Fixed
+
+- Dashboard: the per-module edit panels no longer count preset recalls as
+  edits, and the output trim panel no longer claims to show the stored value.
+
 ## [0.5.0] — 2026-12-30
 
 ### Added

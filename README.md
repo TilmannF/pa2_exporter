@@ -303,9 +303,18 @@ What it shows:
 - **Dynamics** — limiter activity per band (mean threshold state, the honest
   answer to "how hard are they working"), threshold state as a state timeline
   (under/knee/over), compressor activity, input clips
-- **Routing and audit** — mute state timeline, output trim, active feedback
-  suppression filters, and settings changes per module, with preset recalls
-  marked as annotations across the time series
+- **Routing and configuration** — mute state timeline, output trim, active
+  feedback suppression filters
+- **Settings audit** — how many audited settings differ from the stored
+  preset right now, whether the stored values are known, edits and recalls in
+  the range, when the last edit was, a timeline per setting of when it
+  matched the stored preset and when it did not, and edits per module
+- **Preset settings** (collapsed) — every audited setting live next to its
+  stored value in one table, the limiter and crossover values over time
+  against the stored ones, and the switches and filter types as a timeline
+
+Preset recalls (purple) and edits the device counted (orange) are marked as
+annotations across the time series.
 
 Because the exporter stops publishing device state while the PA2 is
 unreachable, outages appear as honest gaps in the graphs rather than flat lines
