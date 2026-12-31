@@ -265,4 +265,70 @@ tests:
               severity: info
             exp_annotations:
               summary: "PA2 preset has unsaved changes"
-              description: "The loaded preset has been modified from the front panel and not stored for an hour. The edits are lost on the next recall or reboot."
+              description: "The loaded preset has been modified and not stored for an hour. The edits survive a power cycle and are lost on the next recall."
+
+  - name: a limiter threshold moved off the stored preset
+    interval: 1m
+    input_series:
+      - series: 'pa2_setting_deviates{job="pa2", instance="pa2:10049", module="Low Outputs Limiter", parameter="Threshold"}'
+        values: "0x5 1x5 0x5"
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: PA2SettingDeviatesFromPreset
+        exp_alerts: []          # not yet: for 1m
+      - eval_time: 8m
+        alertname: PA2SettingDeviatesFromPreset
+        exp_alerts:
+          - exp_labels:
+              job: pa2
+              instance: pa2:10049
+              module: Low Outputs Limiter
+              parameter: Threshold
+              severity: warning
+            exp_annotations:
+              summary: "PA2 Low Outputs Limiter Threshold differs from the stored preset"
+              description: "Low Outputs Limiter Threshold on the PA2 no longer matches the loaded preset. The exporter log has the old and new values."
+      - eval_time: 13m
+        alertname: PA2SettingDeviatesFromPreset
+        exp_alerts: []          # set back: clears
+
+  - name: a one-sample deviation during a recall does not page
+    interval: 1m
+    input_series:
+      - series: 'pa2_setting_deviates{job="pa2", instance="pa2:10049", module="Crossover", parameter="Band_2_Gain"}'
+        values: "0x5 1 0x5"
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: PA2SettingDeviatesFromPreset
+        exp_alerts: []
+
+  - name: an edit after the preset flag has latched still shows
+    interval: 1m
+    input_series:
+      # pa2_preset_modified would read 1 throughout and say nothing new.
+      - series: 'pa2_device_edits_total{job="pa2", instance="pa2:10049"}'
+        values: "3x10 4x20"
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: PA2SettingsEdited
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: PA2SettingsEdited
+        exp_alerts:
+          - exp_labels:
+              job: pa2
+              instance: pa2:10049
+              severity: info
+            exp_annotations:
+              summary: "PA2 settings edited"
+              description: "Somebody edited settings on the PA2 in the last few minutes. The exporter log names audited settings with their old and new values."
+
+  - name: the edit counter restarting with the exporter is not an edit
+    interval: 1m
+    input_series:
+      - series: 'pa2_device_edits_total{job="pa2", instance="pa2:10049"}'
+        values: "18x10 _x30 0x20"
+    alert_rule_test:
+      - eval_time: 55m
+        alertname: PA2SettingsEdited
+        exp_alerts: []

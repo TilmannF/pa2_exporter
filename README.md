@@ -5,7 +5,9 @@
 
 Prometheus exporter for the **dbx DriveRack PA2** loudspeaker management
 system. Monitors levels, limiter and compressor activity, mutes, preset state
-and settings changes over the PA2's network control protocol.
+and settings changes over the PA2's network control protocol — including which
+limiter and crossover settings differ from the stored preset, and when they
+were changed.
 
 Written for [Bunker Rostock](https://www.bunker-rostock.de/), a live venue that
 wanted its PA in the same monitoring stack as everything else: alert when the
@@ -81,6 +83,8 @@ quietly returning metrics anyway.
 | `PA2_EXPORTER_PORT` | `--listen-port` | `10049` (see note) |
 | `PA2_WINDOW_SECONDS` | `--window` | `15` |
 | `PA2_LOG_LEVEL` | `--log-level` | `info` — `debug`, `info`, `warning` or `error`; `debug` traces every protocol line, with the password masked |
+| `PA2_SETTLE_SECONDS` | `--settle` | `2` — quiet time before edits are resolved and a stored-preset reference is taken (see [Settings audit](#settings-audit)) |
+| `PA2_WATCH_ALL_MODULES` | `--watch-all-modules` | off — also count edits in every other static module (EQs, delays, mixer, …) |
 
 The password is the one set in the PA2's network security settings, which is
 also what its control app asks for; `administrator` is the factory default.
@@ -108,8 +112,14 @@ upgrade.
 | `pa2_limiter_enabled{band}` / `pa2_compressor_enabled` / `pa2_afs_enabled` | gauge | 0/1 |
 | `pa2_afs_filters_active` | gauge | feedback suppression filters currently set |
 | `pa2_preset_number`, `pa2_preset_info{number,name}` | gauge | currently loaded preset |
-| `pa2_preset_modified` | gauge | unsaved front-panel tweaks |
+| `pa2_preset_modified` | gauge | unsaved edits; latches on the first one |
 | `pa2_settings_changes_total{module}` | counter | audit trail of tweaks |
+| `pa2_device_edits_total` | counter | edits the device counted, in every module, recalls left out; keeps counting after `pa2_preset_modified` has latched |
+| `pa2_limiter_threshold_db{band}`, `pa2_limiter_overeasy{band}`, `pa2_limiter_max_input_level_db{band}` | gauge | limiter settings (`band`: high/mid/low) |
+| `pa2_crossover_hp_frequency_hz{band}`, `pa2_crossover_lp_frequency_hz{band}`, `pa2_crossover_hp_type{band}`, `pa2_crossover_lp_type{band}`, `pa2_crossover_gain_db{band}`, `pa2_crossover_polarity_inverted{band}` | gauge | crossover settings (`band`: 1, 2, 3 as numbered by the device); LP `Out` reads 20100, filter type 7 = BW 48 |
+| `…_reference…` for each of the above and `pa2_limiter_enabled` | gauge | the value stored in the loaded preset, e.g. `pa2_limiter_threshold_reference_db` |
+| `pa2_setting_deviates{module,parameter}` | gauge | 1 = audited setting differs from the stored preset |
+| `pa2_reference_known` | gauge | 1 = the stored values of the loaded preset are known |
 | `pa2_preset_changes_total` | counter | preset recalls |
 | `pa2_device_info{firmware,instance_name}` | gauge | device identity |
 | `pa2_reconnects_total`, `pa2_last_push_timestamp_seconds` | | session health |
@@ -149,6 +159,67 @@ upgrade.
 - **Reconnects on its own** with exponential backoff (5 s → 60 s), and treats a
   silent socket as dead after 60 s, since a healthy PA2 never stops pushing.
 - Single TCP session, no on-disk state, logs to stdout.
+
+### Settings audit
+
+The settings that decide how loud and how deep a system can go — limiter
+threshold, OverEasy knee, maximum input level and on/off; crossover
+frequencies, filter types, gains and polarity — are exported as gauges, and
+every edit to them is logged:
+
+```
+INFO setting changed: preset=12 module="Low Outputs Limiter" parameter=Threshold old=-21.0dB new=-20.5dB reference=-21.0dB
+INFO edit counted by the device: preset=12 count=3
+INFO preset command: Recall=66
+INFO preset recall: loading, was preset=12
+INFO preset recall: preset=66 previous=12
+INFO subscribed again after the preset load
+INFO reference captured: preset=66 settings=30
+WARNING stored preset differs from its last reference: preset=12 module="Low Outputs Limiter" parameter=Threshold old=-21.0dB new=-20.5dB
+```
+
+- **The stored preset is read without a recall.** The PA2 cannot read a
+  stored preset back except by loading it. But whenever its `Changed` flag
+  reads Unchanged — right after a recall or a store — the live values *are*
+  the stored ones. The exporter remembers them then, per preset number, and
+  exports them as `…_reference` series next to the live values, with
+  `pa2_setting_deviates` marking each difference.
+- **It needs to have seen the preset unedited.** After an exporter restart, or
+  when the device powers up with edits still in place (it restores its last
+  state), the reference is unknown until the next recall:
+  `pa2_reference_known` is 0 and no deviation series exist. The reference
+  lives in memory only.
+- **A store moves the reference.** Storing edited values makes them the new
+  stored preset; the exporter logs a warning naming every setting whose stored
+  value changed. Until the new reference is taken the stored values count as
+  unknown, and they stay unknown if somebody edits again within the settle
+  time — the old reference could otherwise hide a real difference.
+- **One gesture, one line.** Moving a slider pushes every intermediate value;
+  the exporter logs the gesture once the setting has been quiet for
+  `PA2_SETTLE_SECONDS`, with `steps=` saying how many values it went through.
+- **Recalls are not edits.** On a recall the device drops every `\\Preset`
+  subscription (one `unsub` each), loads for about four seconds and pushes no
+  values. The exporter takes the `unsub` burst as the recall, subscribes again
+  after `RELOAD_WAIT` (6 s) and reads the loaded preset from the replies; they
+  become its reference. Settings the new preset lacks (a Mid band, say) are
+  refused by the device and dropped. Recalls occasionally leave the device's
+  network control dead (ping answers, TCP is refused, the preset is not
+  loaded) until a power-cycle; seen on firmware 1.2.0.1, also with recalls
+  from the app.
+- **Edits after the first one are visible.** `pa2_preset_modified` latches on
+  the first edit and stays put. The device's own `StoreCount` keeps moving, one
+  step per edit gesture and one per recall; with the recalls taken out it is
+  `pa2_device_edits_total`, so the second and third edit of a night show up
+  too, in any module, audited or not.
+- **Other modules are opt-in.** `PA2_WATCH_ALL_MODULES` subscribes to the EQs,
+  delays, mixer, compressor, subharmonic synth and signal generator as whole
+  modules, so edits there are counted and logged by name too. The device sends
+  no starting values for these (the first edit logs `old=?`) and no gauges are
+  exported. Off by default because it adds subscriptions the device has to
+  drop and the exporter to renew on every recall.
+- **Who changed something is out of scope.** The protocol does not say which
+  client made a change. If that matters, the answer lies in the network: which
+  device talked to the PA2 when.
 
 ## Docker
 
@@ -242,7 +313,7 @@ holding the last value.
 
 ## Alerting
 
-[`examples/alerts.yml`](examples/alerts.yml) — seven rules, from "the exporter
+[`examples/alerts.yml`](examples/alerts.yml) — nine rules, from "the exporter
 stopped answering" to "somebody was in the rack at four in the morning".
 [`examples/prometheus.yml`](examples/prometheus.yml) is a minimal config that
 loads them.
@@ -255,7 +326,9 @@ loads them.
 | `PA2InputClipping` | any input clip in the last 5 m |
 | `PA2LimiterWorkingHard` | a band sits at or past its limiter knee for a sustained stretch |
 | `PA2SettingsChangedOffHours` | settings change outside the hours anyone should be at the rack |
-| `PA2PresetUnsaved` | front-panel edits left unstored for an hour |
+| `PA2PresetUnsaved` | edits left unstored for an hour |
+| `PA2SettingDeviatesFromPreset` | a limiter or crossover setting differs from the stored preset for a minute |
+| `PA2SettingsEdited` | the device's edit counter moved — every edit, not just the first |
 
 Thresholds come from one venue and are meant to be edited — a festival stage
 running the PA into limiting on purpose wants `PA2LimiterWorkingHard` gone
@@ -282,7 +355,7 @@ anyone. CI runs them:
 
 ```bash
 docker run --rm --entrypoint=/bin/promtool -v "$PWD/examples:/w" -w /w \
-    prom/prometheus:v3.14.0 test rules alerts_test.yml
+    prom/prometheus:v3.17.0 test rules alerts_test.yml
 ```
 
 ## How it works
@@ -304,6 +377,10 @@ pushes every change as a `set` line — meters at roughly 13 Hz, settings when
 somebody touches them. `ls` browses the parameter tree. Node names contain
 spaces (`High Outputs Limiter`), so paths must be quoted.
 
+A subscription to a whole module (`sub "\\Preset\StereoGEQ\SV\*"`) behaves
+differently: the `subr` carries no values, and changes arrive in display form
+only (`set "\\Preset\StereoGEQ\SV\Band_5_Gain" "-1.0dB"`).
+
 `pa2_poc.py` is the standalone protocol explorer this was built from — stdlib
 only, useful for finding paths on your own unit:
 
@@ -323,7 +400,7 @@ describes the same network security model, so it very likely speaks the same
 console protocol — but nobody has published a confirmation, and its parameter
 paths would differ regardless: it is 3-in/6-out with flexible routing, where
 this exporter hardcodes the PA2's fixed stereo three-way layout in
-`FLUID`/`STATE`. Auth and parsing would port unchanged; the path tables would
+`FLUID`/`STATE`/`SETTINGS`. Auth and parsing would port unchanged; the path tables would
 need rewriting. **Reports from VENU360 owners are very welcome.**
 
 Older DriveRacks are out of scope: the 260 and PA+ are RS-232 only, and the
@@ -340,7 +417,8 @@ ruff check .
 
 Tests drive the reader with protocol lines recorded from a real PA2 against a
 stub socket, covering parsing, rolling-window statistics, clip edge detection,
-settings accounting and the disconnected-collector path — all offline.
+settings accounting, the stored-preset reference and the
+disconnected-collector path — all offline.
 
 ### Working without a PA2
 
@@ -364,7 +442,7 @@ version of this mock pushed a plausible-looking value and taught us a model the
 real device does not honour. If you extend the mock, copy what the PA2 actually
 does — a mock that is nicer than the hardware is worse than no mock.
 
-CI runs lint and tests on Python 3.9 and 3.12, scans history with `gitleaks`,
+CI runs lint and tests on Python 3.10, 3.12 and 3.15, scans history with `gitleaks`,
 builds the image for amd64 and arm64, and smoke-tests the container against an
 unreachable device. Tagging `v*` publishes multi-arch images to GHCR.
 
@@ -429,6 +507,7 @@ Released changes are in [CHANGELOG.md](CHANGELOG.md).
 - [x] Published multi-arch images on GHCR and Docker Hub
 - [x] Grafana dashboard
 - [x] Alert rules
+- [x] Settings audit: limiter and crossover settings, stored-preset comparison, edit log
 
 ## License
 

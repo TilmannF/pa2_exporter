@@ -10,6 +10,64 @@ you need to update.
 
 ## [Unreleased]
 
+## [0.5.0] — 2026-12-30
+
+### Added
+
+- **Settings audit.** Limiter (threshold, OverEasy, maximum input level) and
+  crossover (high-/low-pass frequency and type, gain, polarity) settings are
+  exported as gauges: `pa2_limiter_threshold_db{band}`,
+  `pa2_crossover_gain_db{band}` and so on. Crossover bands are labelled by the
+  device's number (`1`, `2`, `3`), since which band feeds which box depends on
+  the wiring.
+- **Stored-preset comparison.** Whenever the device reports the loaded preset
+  unedited, the exporter remembers its values and exports them as
+  `…_reference` series, with `pa2_setting_deviates{module,parameter}` marking
+  every setting that differs and `pa2_reference_known` saying whether a
+  reference exists. Kept in memory only.
+- **Edit log.** Every edit to an audited setting is logged at INFO with the
+  preset, old value, new value and stored value, one line per slider gesture.
+  Recalls and preset commands are logged, and a store that changes the stored
+  values logs a warning.
+- `pa2_device_edits_total`: edits the device itself counted (its `StoreCount`,
+  with the step every recall adds taken out), in every module, audited or
+  not. It keeps counting after `pa2_preset_modified` has latched on the first
+  edit, and each step is logged.
+- `PA2_WATCH_ALL_MODULES` / `--watch-all-modules` (off by default): also count
+  and log edits in the EQs, delays, mixer, compressor, subharmonic synth and
+  signal generator, through module-wide subscriptions.
+- `PA2_SETTLE_SECONDS` / `--settle` (default 2): quiet time before edits are
+  resolved and a reference is taken.
+- Alert rules `PA2SettingDeviatesFromPreset` and `PA2SettingsEdited`, with
+  tests.
+- The mock PA2 serves the audited settings with per-preset stored values,
+  latches `Changed` and counts edits like the device, and recalls and answers
+  module-wide subscriptions the way firmware 1.2.0.1 does.
+
+### Changed
+
+- **Python 3.10 or newer is required.** 3.9 reached end of life in October
+  2025, the current releases of prometheus-client, pytest and setuptools no
+  longer support it, and GitHub's runners no longer offer it.
+- The container image runs on Python 3.15 (was 3.14).
+- Dependency floors raised to the versions tested: prometheus-client 0.27,
+  pytest 9.2, ruff 0.17, setuptools 84. CI and the documented `promtool`
+  command use Prometheus 3.17.
+- Limiter on/off edits are counted in `pa2_settings_changes_total{module="Limiter"}`
+  once the device has been quiet for the settle time, one per gesture.
+- `pa2_settings_changes_total` has a new `module="Crossover"` series, and with
+  `PA2_WATCH_ALL_MODULES` one per watched module.
+
+### Fixed
+
+- **After a preset recall the exporter was blind for a minute.** The device
+  drops every `\\Preset` subscription when it loads a preset and sends
+  nothing more; the exporter only noticed the silence after 60 s and
+  reconnected. It now recognises the recall by those `unsub` lines and
+  subscribes again 6 s later, once the load is over.
+- `PA2PresetUnsaved` said unsaved edits are lost on a reboot. The PA2 restores
+  its last state on power-up, edits included; only a recall discards them.
+
 ## [0.4.0] — 2026-08-29
 
 ### Fixed
@@ -149,7 +207,8 @@ you need to update.
 - CI: ruff, pytest across the supported Python range, `gitleaks` over full
   history, and a container smoke test against an unreachable device.
 
-[Unreleased]: https://github.com/TilmannF/pa2_exporter/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/TilmannF/pa2_exporter/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/TilmannF/pa2_exporter/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/TilmannF/pa2_exporter/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/TilmannF/pa2_exporter/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/TilmannF/pa2_exporter/compare/v0.2.0...v0.2.1

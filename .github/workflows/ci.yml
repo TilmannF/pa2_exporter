@@ -17,7 +17,7 @@ jobs:
         # Floor is the version pyproject claims to support; ceiling is what the
         # container image ships. Keep the ceiling in step with the Dockerfile —
         # otherwise a base-image bump ships a Python the tests never ran on.
-        python-version: ["3.9", "3.12", "3.14"]
+        python-version: ["3.10", "3.12", "3.15"]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -26,6 +26,17 @@ jobs:
       - run: pip install -e ".[dev]"
       - run: ruff check .
       - run: pytest -q
+
+  # Branch protection requires this job, not the matrix jobs: their names carry
+  # the Python version, so every matrix change would strand a required check
+  # that never reports. always() makes a failed or cancelled matrix job fail
+  # this one instead of skipping it, because a skipped check counts as passed.
+  lint-test-ok:
+    needs: lint-test
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "${{ needs.lint-test.result }}" = success
 
   secrets:
     runs-on: ubuntu-latest
@@ -91,7 +102,7 @@ jobs:
         run: |
           promtool() {
             docker run --rm --entrypoint=/bin/promtool \
-              -v "$PWD/examples:/w" -w /w prom/prometheus:v3.14.0 "$@"
+              -v "$PWD/examples:/w" -w /w prom/prometheus:v3.17.0 "$@"
           }
           promtool check config prometheus.yml
           promtool check rules alerts.yml

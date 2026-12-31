@@ -72,7 +72,7 @@ class PA2Connection:
         while b"\n" not in self.buf:
             try:
                 chunk = self.sock.recv(4096)
-            except socket.timeout:
+            except TimeoutError:
                 return None
             if not chunk:
                 raise ConnectionError("PA2 closed connection")

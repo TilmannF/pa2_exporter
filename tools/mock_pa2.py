@@ -8,6 +8,14 @@ quiet passages, limiters biting on peaks, occasional input clips, preset
 recalls and operator tweaks — so dashboards and alert rules can be built and
 seen working before anyone touches a live rack.
 
+Settings behave like the device's: each preset has stored values, an edit
+latches `Changed` and bumps `StoreCount`. A recall, as on firmware 1.2.0.1:
+`Recall` (if the number differs from the last one), `Changed` cleared, an
+`unsub` for every \\Preset subscription, a silent load, then `CurrentPreset`
+(if it differs) and `StoreCount` + 1. No values are pushed; a client has to
+subscribe again to see the loaded preset. Module-wide subscriptions
+(`sub "...\\SV\\*"`) get an empty `subr` and display-only pushes.
+
     python3 tools/mock_pa2.py &
     PA2_HOST=127.0.0.1 PA2_PORT=19998 pa2-exporter
 
@@ -17,7 +25,6 @@ Any password is accepted. Stdlib only; not part of the installed package.
 import argparse
 import math
 import random
-import socket
 import socketserver
 import threading
 import time
@@ -27,6 +34,51 @@ BANDS = ("High", "Mid", "Low")
 CHANNELS = ("Left", "Right")
 PRESETS = {66: "MainHall Rock", 12: "Acoustic Night", 3: "Club Night"}
 
+LIMITER = r"\\Preset\{} Outputs Limiter\SV\{}"
+CROSSOVER = r"\\Preset\Crossover\SV\Band_{}_{}"
+
+
+def stored_settings(threshold_offset=0.0, sub_hp=40.0):
+    """One preset's audited settings, path -> raw value (3-way, bands 1-3)."""
+    s = {}
+    for band, threshold in (("High", -20.0), ("Mid", -19.0), ("Low", -21.0)):
+        s[LIMITER.format(band, "Limiter")] = 1.0
+        s[LIMITER.format(band, "Threshold")] = round(threshold + threshold_offset, 1)
+        s[LIMITER.format(band, "OverEasy")] = 5.0
+        s[LIMITER.format(band, "MaxInputLevel")] = 0.0
+    for n, hp, lp, gain in ((1, 2000.0, 20100.0, -2.0), (2, 100.0, 2000.0, -1.0),
+                            (3, sub_hp, 100.0, -3.0)):
+        s[CROSSOVER.format(n, "HPFrequency")] = hp
+        s[CROSSOVER.format(n, "HPType")] = 7.0
+        s[CROSSOVER.format(n, "LPFrequency")] = lp
+        s[CROSSOVER.format(n, "LPType")] = 7.0
+        s[CROSSOVER.format(n, "Gain")] = gain
+        s[CROSSOVER.format(n, "Polarity")] = 0.0
+    return s
+
+
+STORED = {66: stored_settings(), 12: stored_settings(-3.0, 45.0),
+          3: stored_settings(1.0, 35.0)}
+
+
+def display(path, raw):
+    """The device's display form of a setting."""
+    name = path.rsplit("\\", 1)[1]
+    if name == "Limiter":
+        return "On" if raw else "Off"
+    if name.endswith("Type"):
+        return "BW 48" if raw == 7 else f"Type {int(raw)}"
+    if name.endswith("Polarity"):
+        return "Inverted" if raw else "Normal"
+    if name.endswith("Frequency"):
+        if raw >= 20000:
+            return "Out"
+        return f"{raw / 1000:.2f}kHz" if raw >= 1000 else f"{raw:g}Hz"
+    if name == "OverEasy":
+        return str(int(raw))
+    return f"{raw:.1f}dB"
+
+
 START = time.time()
 STATE = {
     "preset": 66,
@@ -35,6 +87,10 @@ STATE = {
     "gains": {("High", "Left"): 0.0, ("High", "Right"): -1.46,
               ("Mid", "Left"): 0.0, ("Mid", "Right"): 0.0,
               ("Low", "Left"): 0.589, ("Low", "Right"): 0.482},
+    "settings": dict(STORED[66]),
+    "changed": 0,
+    "edit_count": 0,
+    "last_recall": 1,          # the `Recall` value: last recalled number
 }
 
 
@@ -58,6 +114,9 @@ class Handler(socketserver.BaseRequestHandler):
         sock.settimeout(0.05)
         self.buf = b""
         self.authed = False
+        self.wildcards = set()          # modules with a module-wide `sub`
+        self.preset_subs = []           # \\Preset subscriptions, as sent
+        self.after_load = None          # (time, lines) once a recall loads
         self.last_tweak = time.time()
         while True:
             if not self.pump_commands(sock):
@@ -75,7 +134,7 @@ class Handler(socketserver.BaseRequestHandler):
             if not chunk:
                 return False
             self.buf += chunk
-        except socket.timeout:
+        except TimeoutError:
             pass
         except OSError:
             return False
@@ -97,6 +156,13 @@ class Handler(socketserver.BaseRequestHandler):
             self.handle_get(sock, cmd.split('"')[1])
         elif cmd.startswith("sub "):
             path = cmd.split('"')[1]
+            if path.startswith("\\\\Preset"):
+                self.preset_subs.append(path)
+            if path.endswith("\\SV\\*"):
+                # Module-wide: no initial values, display-only pushes later.
+                self.wildcards.add(path.split("\\")[3])
+                sock.sendall(f'subr "{path}" \r\n'.encode())
+                return
             path = path.removesuffix("\\*")
             sock.sendall(self.initial_value(path).encode())
 
@@ -115,7 +181,15 @@ class Handler(socketserver.BaseRequestHandler):
         values = {
             r"\\Storage\Presets\SV\CurrentPreset": (str(STATE["preset"]),
                                                     str(STATE["preset"])),
-            r"\\Storage\Presets\SV\Changed": ("0", "0"),
+            r"\\Storage\Presets\SV\Changed": (
+                "Changed" if STATE["changed"] else "Unchanged",
+                str(STATE["changed"])),
+            r"\\Storage\Presets\SV\StoreCount": (str(STATE["edit_count"]),
+                                                     str(STATE["edit_count"])),
+            r"\\Storage\Presets\SV\Store": ("1", "1"),
+            r"\\Storage\Presets\SV\Recall": (str(STATE["last_recall"]),
+                                             str(STATE["last_recall"])),
+            r"\\Storage\Presets\SV\ReloadPreset": ("1", "1"),
             r"\\Preset\Afs\SV\AFS": ("On", "1"),
             r"\\Preset\Afs\SV\NumFilters": (str(STATE["afs_filters"]),
                                             str(STATE["afs_filters"])),
@@ -136,13 +210,26 @@ class Handler(socketserver.BaseRequestHandler):
                     f"{gain}dB", f"{gain:.6f}")
                 values[rf"\\Preset\OutputGains\SV\{band}{ch}OutputMute"] = (
                     "Off", "0")
-        display, value = values.get(path, ("0", "0"))
-        return line("subr", path, display, value)
+        for spath, raw in STATE["settings"].items():
+            values[spath] = (display(spath, raw), f"{raw:g}")
+        shown, value = values.get(path, ("0", "0"))
+        return line("subr", path, shown, value)
 
     def push(self, sock):
         """Emit one round of meter updates, plus the odd operator action."""
         t = time.time() - START
         out = []
+        if self.after_load and time.time() >= self.after_load[0]:
+            out.extend(self.after_load[1])
+            self.after_load = None
+        if not self.preset_subs:
+            # Unsubscribed by a recall: nothing from \\Preset until the
+            # client subscribes again.
+            try:
+                sock.sendall("".join(out).encode())
+            except OSError:
+                return False
+            return True
 
         for ch in CHANNELS:
             level = program_level(t, 0 if ch == "Left" else 1.7)
@@ -194,7 +281,8 @@ class Handler(socketserver.BaseRequestHandler):
     def operator_action(self):
         """Somebody touching the device, so audit panels have something to show."""
         out = []
-        action = random.choice(["mute", "gain", "preset", "afs"])
+        action = random.choice(["mute", "gain", "preset", "afs",
+                                "limiter", "crossover", "geq"])
         if action == "mute":
             STATE["muted"] = 0.0 if STATE["muted"] else 1.0
             for band in BANDS:
@@ -211,14 +299,85 @@ class Handler(socketserver.BaseRequestHandler):
                 "set", rf"\\Preset\OutputGains\SV\{band}{ch}OutputGain",
                 f"{STATE['gains'][key]}dB", f"{STATE['gains'][key]:.6f}"))
         elif action == "preset":
-            STATE["preset"] = random.choice(list(PRESETS))
-            out.append(line("set", r"\\Storage\Presets\SV\CurrentPreset",
-                            str(STATE["preset"]), str(STATE["preset"])))
+            out.extend(self.recall(random.choice(list(PRESETS))))
+        elif action == "limiter":
+            band = random.choice(BANDS)
+            if random.random() < 0.7:
+                path = LIMITER.format(band, "Threshold")
+                raw = round(STATE["settings"][path] + random.choice((-1, 1))
+                            * random.choice((0.3, 0.6, 0.9)), 1)
+            else:
+                path = LIMITER.format(band, "OverEasy")
+                raw = float(random.randint(3, 8))
+            out.extend(self.edit(path, raw))
+        elif action == "crossover":
+            n = random.randint(1, 3)
+            if random.random() < 0.5:
+                path = CROSSOVER.format(n, "Gain")
+                raw = round(STATE["settings"][path]
+                            + random.choice((-1.0, -0.5, 0.5)), 1)
+            else:
+                path = CROSSOVER.format(n, "HPFrequency")
+                raw = round(STATE["settings"][path] * random.choice((0.95, 1.05)), 1)
+            out.extend(self.edit(path, raw))
+        elif action == "geq":
+            # Not an audited setting: only a module-wide subscription sees it.
+            if "StereoGEQ" in self.wildcards:
+                gain = random.choice((-3.0, -1.5, 0.0, 1.5))
+                band = random.randint(1, 31)
+                out.append(f'set "\\\\Preset\\StereoGEQ\\SV\\Band_{band}_Gain" '
+                           f'"{gain:.1f}dB"\r\n')
+                out.extend(self.mark_edited())
         else:
             STATE["afs_filters"] = random.randint(0, 6)
             out.append(line("set", r"\\Preset\Afs\SV\NumFilters",
                             str(STATE["afs_filters"]),
                             str(STATE["afs_filters"])))
+        return out
+
+    def mark_edited(self):
+        """An edit: `Changed` latches, `StoreCount` counts every one."""
+        out = []
+        if not STATE["changed"]:
+            STATE["changed"] = 1
+            out.append(line("set", r"\\Storage\Presets\SV\Changed",
+                            "Changed", "1"))
+        STATE["edit_count"] += 1
+        out.append(line("set", r"\\Storage\Presets\SV\StoreCount",
+                        str(STATE["edit_count"]), str(STATE["edit_count"])))
+        return out
+
+    def edit(self, path, raw):
+        """Somebody turning a knob on an audited setting."""
+        STATE["settings"][path] = raw
+        return [line("set", path, display(path, raw), f"{raw:g}"),
+                *self.mark_edited()]
+
+    def recall(self, preset):
+        """A recall, in the device's order. No values: they come as `subr`
+        once the client subscribes again."""
+        out = []
+        if preset != STATE["last_recall"]:
+            STATE["last_recall"] = preset
+            out.append(line("set", r"\\Storage\Presets\SV\Recall",
+                            str(preset), str(preset)))
+        if STATE["changed"]:
+            STATE["changed"] = 0
+            out.append(line("set", r"\\Storage\Presets\SV\Changed",
+                            "Unchanged", "0"))
+        out.extend(f'unsub "{p}"\r\n' for p in self.preset_subs)
+        self.preset_subs = []
+        self.wildcards = set()
+        after = []
+        if preset != STATE["preset"]:
+            after.append(line("set", r"\\Storage\Presets\SV\CurrentPreset",
+                              str(preset), str(preset)))
+        STATE["preset"] = preset
+        STATE["settings"] = dict(STORED[preset])
+        STATE["edit_count"] += 1
+        after.append(line("set", r"\\Storage\Presets\SV\StoreCount",
+                          str(STATE["edit_count"]), str(STATE["edit_count"])))
+        self.after_load = (time.time() + 4.0, after)
         return out
 
 
