@@ -26,6 +26,8 @@ you need to update.
 
 - Dashboard: the per-module edit panels no longer count preset recalls as
   edits, and the output trim panel no longer claims to show the stored value.
+- Dashboard: the preset recall annotation could miss a recall whose counter
+  step fell between two of its one-minute windows. Its windows now overlap.
 
 ## [0.5.0] — 2026-12-30
 
