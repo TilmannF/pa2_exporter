@@ -4985,7 +4985,7 @@
                     "kind": "DataQuery",
                     "spec": {
                       "editorMode": "code",
-                      "expr": "max_over_time(timestamp(increase(pa2_device_edits_total{instance=\"$device\",job=\"$job\"}[1m]) > 0)[$__range:30s]) * 1000",
+                      "expr": "(max_over_time((timestamp(pa2_device_edits_total{instance=\"$device\",job=\"$job\"}) and (irate(pa2_device_edits_total{instance=\"$device\",job=\"$job\"}[1m]) > 0))[$__range:10s]) > time() - $__range_s) * 1000",
                       "instant": true,
                       "legendFormat": "last edit",
                       "range": false
@@ -5000,7 +5000,7 @@
             "transformations": []
           }
         },
-        "description": "When the device last counted an edit within the selected range, to the nearest half minute.",
+        "description": "When the device last counted an edit within the selected range, to the scrape interval: the time of the first scrape that saw it.",
         "id": 50,
         "links": [],
         "title": "Last edit",
