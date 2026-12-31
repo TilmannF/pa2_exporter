@@ -4644,9 +4644,9 @@
                     "spec": {
                       "editorMode": "code",
                       "expr": "pa2_reference_known{instance=\"$device\",job=\"$job\"}",
-                      "instant": false,
+                      "instant": true,
                       "legendFormat": "known",
-                      "range": true
+                      "range": false
                     },
                     "version": "v0"
                   },
@@ -4658,7 +4658,7 @@
             "transformations": []
           }
         },
-        "description": "Whether the exporter has seen the loaded preset unedited since it started or the preset was last recalled. Without it there is nothing to compare against.",
+        "description": "Whether the exporter has seen the loaded preset unedited since it started or the preset was last recalled. Without it there is nothing to compare against. Shows — while there is no session with the device.",
         "id": 48,
         "links": [],
         "title": "Stored preset known",
@@ -4749,9 +4749,9 @@
                     "spec": {
                       "editorMode": "code",
                       "expr": "sum(pa2_setting_deviates{instance=\"$device\",job=\"$job\"}) or (sum(pa2_reference_known{instance=\"$device\",job=\"$job\"}) - 1)",
-                      "instant": false,
+                      "instant": true,
                       "legendFormat": "settings",
-                      "range": true
+                      "range": false
                     },
                     "version": "v0"
                   },
@@ -4763,7 +4763,7 @@
             "transformations": []
           }
         },
-        "description": "How many audited settings differ from the values stored in the loaded preset right now. UNKNOWN until the exporter has seen the preset unedited. A store makes the new values the stored ones, so edits that were stored show up in the edit count, not here.",
+        "description": "How many audited settings differ from the values stored in the loaded preset right now. UNKNOWN until the exporter has seen the preset unedited. A store makes the new values the stored ones, so edits that were stored show up in the edit count, not here. Shows — while there is no session with the device.",
         "id": 49,
         "links": [],
         "title": "Settings off preset",
